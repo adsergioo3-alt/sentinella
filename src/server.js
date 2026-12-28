@@ -146,7 +146,9 @@ function pushEvent(type, data = {}, { to = null, except = null } = {}) {
   const event = { seq: ++seq, ts: new Date().toISOString(), type, to: recipients, except, ...data };
   eventLog.push(event);
   if (eventLog.length > 500) eventLog.splice(0, eventLog.length - 500);
-  const payload = `data: ${JSON.stringify(publicEvent(event))}\n\n`;
+  // id: = seq, para o EventSource mandar Last-Event-ID ao reconectar
+  // e o servidor reentregar o que se perdeu na queda (ver GET /events).
+  const payload = `id: ${event.seq}\ndata: ${JSON.stringify(publicEvent(event))}\n\n`;
   for (const [id, p] of presence) {
     if (recipients && !recipients.includes(id)) continue;
     if (except && id === except) continue;
@@ -406,17 +408,33 @@ const server = http.createServer(async (req, res) => {
       privateCall: callSummary(call) });
   }
 
-  // Eventos via SSE (web e plataformas com suporte)
+  // Eventos via SSE (web e plataformas com suporte).
+  // Replay: o cliente passa ?cursor=<cursor do join> na primeira conexão
+  // e o EventSource manda Last-Event-ID nas reconexões. Sem reentregar
+  // os eventos perdidos, a sinalização WebRTC (answer/ICE) enviada
+  // enquanto o canal ainda não abriu — ou durante uma queda — sumia e
+  // a voz nunca conectava, mesmo com o floor concedido.
   if (route === "GET /api/v1/events") {
     res.writeHead(200, {
       "Content-Type": "text/event-stream", "Cache-Control": "no-cache",
       Connection: "keep-alive", "Access-Control-Allow-Origin": "*",
     });
-    res.write(`data: ${JSON.stringify({ seq, type: "connected", speaker,
+    const cursorParam = url.searchParams.has("cursor")
+      ? Number(url.searchParams.get("cursor")) : NaN;
+    const lastEventId = Number(req.headers["last-event-id"]);
+    const cursor = Number.isFinite(lastEventId) && lastEventId >= 0
+      ? lastEventId
+      : (Number.isFinite(cursorParam) && cursorParam >= 0 ? cursorParam : null);
+    // Registra antes do replay: este trecho é síncrono, então nenhum
+    // evento novo entra no meio — replay e ao vivo não se duplicam.
+    presence.get(me).sse.add(res);
+    if (cursor !== null)
+      for (const ev of eventsFor(me, cursor))
+        res.write(`id: ${ev.seq}\ndata: ${JSON.stringify(ev)}\n\n`);
+    res.write(`id: ${seq}\ndata: ${JSON.stringify({ seq, type: "connected", speaker,
       privateCall: callSummary(currentCallOf(me)),
       pendingMessages: presence.get(me).role === "operator"
         ? [] : pendingMessagesFor(normalizeName(presence.get(me).name)) })}\n\n`);
-    presence.get(me).sse.add(res);
     const ping = setInterval(() => res.write(": ping\n\n"), 25000);
     req.on("close", () => { clearInterval(ping); presence.get(me)?.sse.delete(res); });
     return;

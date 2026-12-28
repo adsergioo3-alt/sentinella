@@ -17,6 +17,9 @@ let privateCall = null;   // chamada privada atual (resumo do servidor)
 let privateSpeaker = null;
 let iceServers = [];
 let config = {};
+let lastSeq = 0;                 // último evento SSE aplicado (dedupe do replay)
+const pendingIce = new Map();    // userId -> candidatos ICE aguardando descrição remota
+const makingOffer = new Set();   // userIds com offer em andamento (anti-glare)
 
 async function post(path, body = {}) {
   const headers = { "Content-Type": "application/json" };
@@ -67,12 +70,21 @@ function renderUsers() {
   }
 }
 
+// Transmitindo = floor concedido E botão segurado. A track do
+// microfone fica sempre enabled: quem abre/fecha o envio é o sender
+// de cada peer (replaceTrack track/null em applyRouting). Track
+// desabilitada na criação da offer pode gerar m-line sem envio em
+// alguns navegadores — o colaborador ouvia a central, mas a resposta
+// dele nunca saía (relato de 2026-12-28).
+let transmitting = false;
 function setMic(on) {
-  if (localStream) localStream.getAudioTracks().forEach((t) => (t.enabled = on));
+  transmitting = on;
+  if (localStream) localStream.getAudioTracks().forEach((t) => (t.enabled = true));
   $("pttBtn").classList.toggle("transmitting", on);
   $("pttBtn").textContent = on
     ? "🔴 TRANSMITINDO…"
     : privateCall ? "🎙️ SEGURE PARA RESPONDER" : "🎙️ SEGURE PARA FALAR";
+  applyRouting();
 }
 
 // Bipe curto de alerta (colaborador ouve sem tocar em nada).
@@ -100,8 +112,11 @@ function privatePeerId() {
   return privateCall.operator.id === me.userId ? privateCall.target.id : privateCall.operator.id;
 }
 
-// Corta o canal geral durante o privado: minha voz só vai para o par
-// (sender sem track para os demais) e só ouço o par.
+// Roteamento do áudio nos dois sentidos:
+// - envio: minha voz só sai com o floor (transmitting) e, em privado,
+//   só para o par; fora isso o sender fica sem track (silêncio total,
+//   sem depender de track.enabled);
+// - recepção: em privado só ouço o par; no geral ouço todos.
 async function applyRouting() {
   const peerId = privatePeerId();
   const track = localStream?.getAudioTracks()[0] || null;
@@ -109,7 +124,7 @@ async function applyRouting() {
     const allowed = !privateCall || id === peerId;
     for (const sender of pc.getSenders())
       if (sender.track === null || sender.track?.kind === "audio")
-        try { await sender.replaceTrack(allowed ? track : null); } catch {}
+        try { await sender.replaceTrack(allowed && transmitting ? track : null); } catch {}
     const audio = document.getElementById("audio-" + id);
     if (audio) {
       audio.muted = !allowed;
@@ -122,6 +137,10 @@ function createPeer(peerId) {
   const pc = new RTCPeerConnection({ iceServers });
   peers.set(peerId, pc);
   localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+  // Direção explícita nos dois sentidos, mesmo com o sender ainda sem
+  // track (só entra track quando o floor é concedido).
+  for (const tr of pc.getTransceivers()) tr.direction = "sendrecv";
+  applyRouting();
   pc.onicecandidate = (e) => {
     if (e.candidate) post("/api/v1/signal", { to: peerId, kind: "ice", data: e.candidate });
   };
@@ -131,12 +150,41 @@ function createPeer(peerId) {
       audio = document.createElement("audio");
       audio.id = "audio-" + peerId;
       audio.autoplay = true;
+      audio.playsInline = true;
       $("audios").appendChild(audio);
     }
     audio.srcObject = e.streams[0];
+    // Tocar é obrigatório: sem play() explícito alguns navegadores
+    // seguram o áudio remoto mesmo com autoplay. Se bloquear, o
+    // próximo toque/clique na tela retoma (ouvir sem interagir é a
+    // regra; isto é só a rede de segurança do navegador).
+    audio.play().catch(() => {
+      $("status").textContent = "🔇 Toque na tela uma vez para liberar o áudio do rádio.";
+      addEventListener("pointerdown", () => audio.play().catch(() => {}), { once: true });
+    });
     applyRouting(); // respeita privado já em andamento
   };
+  pc.oniceconnectionstatechange = () => {
+    // ICE caiu (troca de rede, NAT): o lado "iniciador" (menor id,
+    // determinístico para os dois não brigarem) reinicia o ICE com
+    // nova offer; o outro lado só responde.
+    if (pc.iceConnectionState === "failed" && me && me.userId < peerId)
+      sendOffer(peerId, { iceRestart: true }).catch(() => {});
+  };
   return pc;
+}
+
+async function sendOffer(peerId, options = {}) {
+  const pc = peers.get(peerId) || createPeer(peerId);
+  makingOffer.add(peerId);
+  try {
+    const offer = await pc.createOffer(options);
+    await pc.setLocalDescription(offer);
+    const r = await post("/api/v1/signal", { to: peerId, kind: "offer", data: offer });
+    if (r.error) { pc.close(); peers.delete(peerId); }
+  } finally {
+    makingOffer.delete(peerId);
+  }
 }
 
 async function callPeer(peerId) {
@@ -144,11 +192,16 @@ async function callPeer(peerId) {
   // Em privado, sinalização com terceiros é bloqueada pelo servidor;
   // conecta quando a chamada terminar (ensurePeers).
   if (privateCall && peerId !== privatePeerId()) return;
-  const pc = createPeer(peerId);
-  const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
-  const r = await post("/api/v1/signal", { to: peerId, kind: "offer", data: offer });
-  if (r.error) { pc.close(); peers.delete(peerId); }
+  await sendOffer(peerId);
+}
+
+async function flushPendingIce(peerId) {
+  const pc = peers.get(peerId);
+  const queue = pendingIce.get(peerId) || [];
+  pendingIce.delete(peerId);
+  if (!pc) return;
+  for (const candidate of queue)
+    try { await pc.addIceCandidate(candidate); } catch {}
 }
 
 function ensurePeers() {
@@ -160,15 +213,34 @@ async function handleSignal({ from, kind, data }) {
   let pc = peers.get(from);
   if (kind === "offer") {
     if (!pc) pc = createPeer(from);
+    // Glare: os dois ofereceram ao mesmo tempo. O lado "educado"
+    // (menor id) desfaz a própria offer e aceita a do outro; o outro
+    // ignora a offer recebida e espera a answer da sua.
+    const collision = makingOffer.has(from) || pc.signalingState !== "stable";
+    if (collision && me.userId > from) return;
+    if (collision) await pc.setLocalDescription({ type: "rollback" }).catch(() => {});
     await pc.setRemoteDescription(data);
+    await flushPendingIce(from);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     post("/api/v1/signal", { to: from, kind: "answer", data: answer });
     applyRouting();
   } else if (kind === "answer" && pc) {
-    await pc.setRemoteDescription(data);
-  } else if (kind === "ice" && pc) {
-    try { await pc.addIceCandidate(data); } catch {}
+    if (pc.signalingState === "have-local-offer") {
+      await pc.setRemoteDescription(data);
+      await flushPendingIce(from);
+      applyRouting();
+    }
+  } else if (kind === "ice") {
+    // ICE pode chegar antes da offer/answer (POSTs em paralelo) ou
+    // antes de o peer existir: guarda e aplica após a descrição remota,
+    // em vez de descartar o candidato.
+    if (pc?.remoteDescription) {
+      try { await pc.addIceCandidate(data); } catch {}
+    } else {
+      if (!pendingIce.has(from)) pendingIce.set(from, []);
+      pendingIce.get(from).push(data);
+    }
   }
 }
 
@@ -189,6 +261,10 @@ function showPrivate(call, incoming) {
   $("pttHint").textContent = "Segure para responder no privado. Solte para ouvir.";
   setMic(false);
   if (incoming) beep();
+  // Garante conexão WebRTC com o par mesmo se ela ainda não existia
+  // (ex.: central chamou antes de o peer do canal geral conectar).
+  const peerId = privatePeerId();
+  if (peerId && !peers.has(peerId)) callPeer(peerId);
   applyRouting();
   renderUsers();
 }
@@ -399,7 +475,8 @@ function showVersion(v) {
   $("versionFooter").textContent = `Sentinela PTT ${label}`;
   document.title = `Sentinela PTT ${label} — Sala Geral`;
 }
-fetch("/api/v1/config").then((r) => r.json()).then((c) => {
+async function loadConfig() {
+  const c = await (await fetch("/api/v1/config")).json();
   config = c;
   showVersion(c.version);
   iceServers = c.iceServers || [];
@@ -408,12 +485,17 @@ fetch("/api/v1/config").then((r) => r.json()).then((c) => {
     $("operatorNote").hidden = false;
   }
   refreshJoinForm();
-}).catch(() => showVersion(null));
+  return c;
+}
+// Entrar só depois do /config: sem ele não há STUN e a voz não
+// atravessa redes diferentes.
+const configReady = loadConfig().catch(() => { showVersion(null); return null; });
 
 $("joinBtn").onclick = async () => {
   const name = $("name").value.trim();
   if (!name) return alert("Digite seu nome.");
   const role = selectedRole();
+  if (!(await configReady)) await loadConfig().catch(() => {});
   try {
     localStream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -436,9 +518,17 @@ $("joinBtn").onclick = async () => {
   for (const p of joined.peers) users.set(p.id, p);
   speaker = joined.speaker;
 
-  const events = new EventSource(`/api/v1/events?token=${me.token}`);
+  // cursor do join: o servidor reentrega o que aconteceu entre o join
+  // e a abertura do SSE (answer/ICE inclusos); nas reconexões o
+  // EventSource manda Last-Event-ID sozinho.
+  lastSeq = joined.cursor || 0;
+  const events = new EventSource(`/api/v1/events?token=${me.token}&cursor=${lastSeq}`);
   events.onmessage = async (e) => {
     const ev = JSON.parse(e.data);
+    if (ev.type !== "connected") {
+      if (ev.seq && ev.seq <= lastSeq) return; // replay duplicado
+      if (ev.seq) lastSeq = ev.seq;
+    }
     if (ev.type === "user-joined") { users.set(ev.user.id, ev.user); renderUsers(); }
     if (ev.type === "user-status") { users.set(ev.user.id, ev.user); renderUsers(); }
     if (ev.type === "user-left") {
@@ -495,12 +585,18 @@ $("joinBtn").onclick = async () => {
 };
 
 // ----- PTT (geral ou resposta no privado: mesmo botão) -----
+let pttHeld = false; // botão fisicamente segurado agora
 async function startTalk() {
   if (!me) return;
   if (privateCall ? privateSpeaker === me.userId : speaker === me.userId) return;
+  const track = localStream?.getAudioTracks()[0];
+  if (track && (track.muted || track.readyState !== "live"))
+    $("status").textContent = "⚠️ Microfone mudo ou desconectado neste aparelho — verifique a permissão do navegador.";
   const r = await post("/api/v1/ptt/start");
   if (r.granted) {
     if (r.scope === "private") privateSpeaker = me.userId; else speaker = me.userId;
+    // Soltou o botão antes de o servidor conceder: não transmite.
+    if (!pttHeld) return stopTalk();
     setMic(true);
     renderUsers();
   } else {
@@ -513,15 +609,25 @@ async function startTalk() {
 async function stopTalk() {
   if (!me) return;
   const talking = privateCall ? privateSpeaker === me.userId : speaker === me.userId;
-  if (!talking) return;
+  if (!talking) { setMic(false); return; }
   setMic(false);
+  if (privateCall) privateSpeaker = null; else speaker = null;
   await post("/api/v1/ptt/stop");
+  renderUsers();
 }
 
 const btn = $("pttBtn");
-btn.addEventListener("pointerdown", (e) => { e.preventDefault(); startTalk(); });
-btn.addEventListener("pointerup", stopTalk);
-btn.addEventListener("pointerleave", stopTalk);
-btn.addEventListener("pointercancel", stopTalk);
-addEventListener("keydown", (e) => { if (e.code === "Space" && !e.repeat && me) { e.preventDefault(); startTalk(); } });
-addEventListener("keyup", (e) => { if (e.code === "Space") stopTalk(); });
+btn.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  // Captura o ponteiro: segurar no celular não vira rolagem nem
+  // pointercancel no meio da fala (com touch-action:none no CSS).
+  try { btn.setPointerCapture(e.pointerId); } catch {}
+  pttHeld = true;
+  startTalk();
+});
+const releaseBtn = () => { pttHeld = false; stopTalk(); };
+btn.addEventListener("pointerup", releaseBtn);
+btn.addEventListener("pointercancel", releaseBtn);
+btn.addEventListener("contextmenu", (e) => e.preventDefault());
+addEventListener("keydown", (e) => { if (e.code === "Space" && !e.repeat && me) { e.preventDefault(); pttHeld = true; startTalk(); } });
+addEventListener("keyup", (e) => { if (e.code === "Space") releaseBtn(); });

@@ -1,4 +1,4 @@
-# Sentinela PTT 📻 — v1.3.0
+# Sentinela PTT 📻 — v1.3.1
 
 Rádio PTT **API-first** para equipes de segurança: uma sala fixa
 (Sala Geral), sem banco de dados (sala, usuários, registro de chamadas e

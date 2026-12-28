@@ -18,7 +18,7 @@ button { cursor: pointer; border: none; border-radius: 12px; }
 #privateBox p { margin: 0 0 10px; font-size: 17px; font-weight: bold; }
 #endCallBtn { background: #dc2626; color: #fff; padding: 10px 16px; font-size: 15px; }
 #pttBtn { width: 220px; height: 220px; border-radius: 50%; font-size: 20px; font-weight: bold;
-  background: #374151; color: #fff; margin-top: 16px; touch-action: none; user-select: none; -webkit-user-select: none; }
+  background: #374151; color: #fff; margin-top: 16px; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 #pttBtn:disabled { opacity: .45; }
 #pttBtn.transmitting { background: #dc2626; }
 body.in-private #pttBtn { background: #92400e; }

@@ -139,7 +139,7 @@ No SSE, como nem toda plataforma permite header, também aceita
 
 ### GET /config — configuração do cliente (sem token)
 ```json
-{ "version": "1.3.0", "iceServers": [{ "urls": ["stun:stun.l.google.com:19302"] }],
+{ "version": "1.3.1", "iceServers": [{ "urls": ["stun:stun.l.google.com:19302"] }],
   "pinRequired": true,
   "operatorAvailable": true,
   "privateCallTimeoutMs": 300000,
@@ -152,7 +152,7 @@ não ofereça entrada de central.
 
 ### GET /health — servidor vivo? (sem token)
 ```json
-{ "ok": true, "version": "1.3.0" }
+{ "ok": true, "version": "1.3.1" }
 ```
 
 ### GET /room — sala, quem está online e quem fala (sem token)
@@ -194,7 +194,15 @@ Resposta inclui `status` e `privateCall` atual (ou `null`).
 ### GET /ptt — quem transmite no geral (`speaker`) e no seu privado (`privateSpeaker`)
 
 ### GET /events — eventos em tempo real (SSE)
-Stream `text/event-stream`, uma linha `data: {...}` por evento.
+Stream `text/event-stream`, uma linha `data: {...}` por evento, com
+`id: <seq>` em cada evento. **Passe `?cursor=<cursor do /join>` na
+primeira conexão**: o servidor reentrega os eventos entre o join e a
+abertura do canal (sinalização WebRTC inclusa — sem isso, answer/ICE
+enviados nesse intervalo se perdem e a voz não conecta). Nas
+reconexões, o header `Last-Event-ID` (automático no `EventSource`)
+faz o mesmo papel; clientes sem `EventSource` devem guardar o último
+`seq` aplicado, passar como `cursor` ao reconectar e ignorar eventos
+repetidos (`seq` menor ou igual ao já aplicado).
 
 ### GET /events/poll?cursor=N&timeout=20 — eventos via long-polling
 Para plataformas sem SSE: a chamada espera até 20s por eventos novos.
