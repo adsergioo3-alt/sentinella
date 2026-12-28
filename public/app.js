@@ -56,13 +56,15 @@ function renderUsers() {
     if (me.role === "operator" && u.role === "collaborator" && !privateCall) {
       if (u.status !== "private") {
         const btn = document.createElement("button");
-        btn.textContent = "🔒 Falar privado";
+        btn.textContent = "🔒 Privado";
+        btn.title = "Falar privado com " + u.name;
         btn.onclick = () => startPrivateCall(u.id);
         li.appendChild(btn);
       }
       const voiceBtn = document.createElement("button");
       voiceBtn.className = "voiceBtn";
-      voiceBtn.textContent = "🎙️ Mensagem";
+      voiceBtn.textContent = "🎙️ Msg";
+      voiceBtn.title = "Mensagem de voz para " + u.name;
       voiceBtn.onclick = () => { $("voiceTo").value = u.name; toggleRecording(); };
       li.appendChild(voiceBtn);
     }
@@ -568,10 +570,11 @@ $("joinBtn").onclick = async () => {
   // Quem entra chama quem já estava na sala
   ensurePeers();
 
+  document.body.classList.toggle("operator", me.role === "operator");
   $("joinBox").hidden = true;
   $("radioBox").hidden = false;
   $("status").textContent = me.role === "operator"
-    ? "Você é a central. Use “Falar privado” ou grave uma mensagem de voz. 🎧"
+    ? "Você é a central 🎧 — Privado ou Msg em cada colaborador."
     : "Você está na sala. Se a central chamar ou mandar mensagem, você ouve automaticamente. 🎧";
   $("pttBtn").disabled = false;
   renderUsers();

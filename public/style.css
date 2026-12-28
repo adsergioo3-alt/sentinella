@@ -42,3 +42,33 @@ body.in-private #pttBtn.transmitting { background: #dc2626; }
 .versionBadge { display: inline-block; vertical-align: middle; font-size: 13px; font-weight: bold;
   background: #1d4ed8; color: #fff; border-radius: 999px; padding: 3px 10px; }
 #versionFooter { margin-top: 20px; opacity: .75; }
+
+/* Layout slim da central/operador: linhas baixas, botões pequenos na
+   mesma linha, espaçamento mínimo — cabem muito mais membros sem
+   rolagem. A visão do colaborador (PTT grande) não muda. */
+body.operator main { width: min(560px, 96vw); padding: 10px 12px; }
+body.operator h1 { font-size: 21px; margin: 2px 0; }
+body.operator #room { margin: 2px 0 6px; font-size: 14px; color: #d1d5db; }
+body.operator #status { margin: 4px 0; font-size: 14px; }
+body.operator h2 { font-size: 15px; margin: 8px 0 4px; text-align: left; }
+body.operator #users { margin: 0; }
+body.operator #users li { margin: 3px 0; padding: 4px 8px; border-radius: 8px; gap: 6px; font-size: 14px; }
+body.operator #users li.speaking, body.operator #users li.private { outline-width: 2px; }
+body.operator #users .badge { font-size: 12px; margin-left: auto; white-space: nowrap; }
+body.operator #users button { padding: 4px 9px; font-size: 12.5px; border-radius: 8px; }
+body.operator #operatorBox { padding: 8px 10px; margin: 6px 0; border-radius: 10px; }
+body.operator #operatorBox h2, body.operator #operatorBox h3 { font-size: 14px; margin: 2px 0 4px; }
+body.operator #operatorBox .hint { font-size: 12.5px; margin: 0 0 6px; }
+body.operator #operatorBox input[type="text"] { padding: 8px 10px; font-size: 15px; margin-bottom: 6px; border-radius: 9px; }
+body.operator #recordBtn { padding: 8px; font-size: 14px; border-radius: 9px; }
+body.operator #cancelRecordBtn { padding: 8px 12px; font-size: 13px; border-radius: 9px; }
+body.operator #recordStatus { margin: 4px 0; font-size: 12.5px; }
+body.operator #sentMessages li { margin: 3px 0; padding: 4px 8px; border-radius: 8px; font-size: 13px; }
+body.operator #sentMessages button { padding: 3px 8px; font-size: 12px; border-radius: 7px; }
+body.operator #privateBox { padding: 8px 10px; margin: 6px 0; border-radius: 10px; }
+body.operator #privateBox p { margin: 0 0 6px; font-size: 15px; }
+body.operator #endCallBtn { padding: 6px 12px; font-size: 13.5px; border-radius: 9px; }
+body.operator #pttBtn { width: 100%; height: 64px; border-radius: 14px; font-size: 17px; margin-top: 8px; }
+body.operator #pttHint { margin: 5px 0 0; font-size: 12.5px; }
+body.operator #versionFooter { margin-top: 8px; font-size: 12px; }
+body.operator .versionBadge { font-size: 11.5px; padding: 2px 8px; }

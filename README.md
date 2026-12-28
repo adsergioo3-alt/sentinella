@@ -1,5 +1,10 @@
-# Sentinela PTT 📻 — v1.3.1
+# Sentinela PTT 📻 — v1.4.0
 
+
+> **v1.4.0:** layout slim da central/operador no cliente web — membros em
+> linhas baixas com botões pequenos (Privado/Msg) na mesma linha,
+> espaçamento mínimo e PTT largo e baixo. A visão do colaborador
+> (botão PTT grande) não muda.
 Rádio PTT **API-first** para equipes de segurança: uma sala fixa
 (Sala Geral), sem banco de dados (sala, usuários, registro de chamadas e
 metadados das mensagens em `data/state.json`; áudio das mensagens em
