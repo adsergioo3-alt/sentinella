@@ -3,8 +3,19 @@
 // usando apenas estas APIs. Ver docs/API.md.
 //
 // - Uma sala fixa ("Sala Geral"), guardada em data/state.json
-// - Colaborador entra só com o nome (POST /api/v1/join) e recebe um token
+// - Colaborador entra só com o nome (+ PIN se ROOM_PIN) via POST /api/v1/join
+// - Operador da central entra com role:"operator" + senha própria
+//   (OPERATOR_PASSWORD). Sem essa variável, o papel operator fica
+//   indisponível — nunca existe senha padrão.
 // - Presença e controle de quem fala (floor) em memória
+// - Chamada privada central -> colaborador: só os dois recebem
+//   sinalização/áudio; o colaborador ouve automaticamente (cliente),
+//   microfone mudo, botão PTT só para responder
+// - Mensagem de voz gravada da central para um colaborador pelo nome,
+//   online ou offline: áudio em data/messages/, metadados em JSON,
+//   entrega automática ao entrar/reconectar (ouve sem interagir),
+//   status pendente/entregue/ouvida/expirada, cancelável enquanto
+//   pendente. Só a central envia; só o destinatário baixa/ ouve.
 // - Eventos em tempo real: SSE (/api/v1/events) ou long-polling
 //   (/api/v1/events/poll) para plataformas sem suporte a SSE
 // - Sinalização WebRTC repassada pela API (/api/v1/signal);
@@ -16,34 +27,128 @@ const os = require("os");
 const crypto = require("crypto");
 const store = require("./store");
 
+// Fonte única da versão: package.json. Toda mudança entregue sobe a
+// versão lá (ver "Versionamento" no README) e o layout mostra a atual.
+const VERSION = require("../package.json").version;
 const PORT = process.env.PORT || 3000;
 const PUBLIC = path.join(__dirname, "..", "public");
 const STALE_MS = 20000; // sem heartbeat/eventos por 20s = saiu da sala
 
 const sessions = new Map(); // token -> userId
-const pinAttempts = new Map(); // ip -> { count, until } (anti força-bruta no PIN)
+const pinAttempts = new Map(); // ip -> { count, until } (anti força-bruta)
 
-function pinOk(pin) {
-  const expected = process.env.ROOM_PIN || "";
-  if (!expected) return true; // sem PIN configurado, entrada livre
-  const a = Buffer.from(String(pin || ""));
+function secretOk(given, expected) {
+  if (!expected) return false;
+  const a = Buffer.from(String(given || ""));
   const b = Buffer.from(expected);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
-const presence = new Map(); // userId -> { name, lastSeen, sse: Set<res> }
-let speaker = null;         // userId de quem está transmitindo
+function pinOk(pin) {
+  const expected = process.env.ROOM_PIN || "";
+  if (!expected) return true; // sem PIN configurado, entrada livre
+  return secretOk(pin, expected);
+}
+function privateTimeoutMs() {
+  const n = Number(process.env.PRIVATE_CALL_TIMEOUT_MS);
+  return Number.isFinite(n) && n > 0 ? n : 5 * 60 * 1000; // 5 min sem atividade
+}
+
+// ----- mensagens de voz gravadas (central -> colaborador) -----
+function voiceMaxBytes() {
+  const n = Number(process.env.VOICE_MESSAGE_MAX_BYTES);
+  return Number.isFinite(n) && n > 0 ? n : 2 * 1024 * 1024; // 2 MB
+}
+function voiceTtlMs() {
+  const n = Number(process.env.VOICE_MESSAGE_TTL_MS);
+  return Number.isFinite(n) && n > 0 ? n : 24 * 60 * 60 * 1000; // 24 h
+}
+function voiceRetentionMs() {
+  const n = Number(process.env.VOICE_MESSAGE_RETENTION_MS);
+  return Number.isFinite(n) && n > 0 ? n : 7 * 24 * 60 * 60 * 1000; // 7 dias de metadados
+}
+const VOICE_MAX_DURATION_SEC = 60; // alvo no cliente (servidor limita bytes)
+
+// Identidade do colaborador é o nome normalizado (sem acento/caixa/
+// espaços extras) + PIN compartilhado da sala. Não é conta individual:
+// quem entrar com o mesmo nome e o PIN recebe as mensagens daquele nome.
+function normalizeName(name) {
+  return String(name || "")
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .trim().replace(/\s+/g, " ").toLowerCase().slice(0, 30);
+}
+
+// Formatos aceitos: mime -> extensão gerada pelo servidor (nunca usa
+// nome de arquivo enviado pelo cliente) + assinatura inicial do arquivo.
+const VOICE_FORMATS = {
+  "audio/webm": { ext: "webm", magic: (b) => b.length > 4 && b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3 },
+  "audio/ogg": { ext: "ogg", magic: (b) => b.subarray(0, 4).toString("latin1") === "OggS" },
+  "audio/mp4": { ext: "m4a", magic: (b) => b.length > 8 && b.subarray(4, 8).toString("latin1") === "ftyp" },
+  "audio/mpeg": { ext: "mp3", magic: (b) => b.subarray(0, 3).toString("latin1") === "ID3" || (b.length > 1 && b[0] === 0xff && (b[1] & 0xe0) === 0xe0) },
+  "audio/wav": { ext: "wav", magic: (b) => b.subarray(0, 4).toString("latin1") === "RIFF" && b.subarray(8, 12).toString("latin1") === "WAVE" },
+  "audio/x-wav": { ext: "wav", magic: (b) => b.subarray(0, 4).toString("latin1") === "RIFF" && b.subarray(8, 12).toString("latin1") === "WAVE" },
+};
+
+function messageSummary(m) {
+  if (!m) return null;
+  const { file, ...rest } = m; // caminho interno nunca vai para o cliente
+  return rest;
+}
+function messageFilePath(m) {
+  return m.file ? path.join(store.MESSAGES_DIR, path.basename(m.file)) : null;
+}
+function deleteMessageAudio(m) {
+  const full = messageFilePath(m);
+  if (full) try { fs.unlinkSync(full); } catch {}
+}
+function operatorIds() {
+  return [...presence].filter(([, p]) => p.role === "operator").map(([id]) => id);
+}
+function pushMessageStatus(m) {
+  const ids = operatorIds();
+  if (ids.length) pushEvent("voice-message-status", { message: messageSummary(m) }, { to: ids });
+}
+// Expira pendentes/entregues vencidas: apaga o áudio na hora e marca
+// "expired" (metadado fica pelo prazo de retenção para a central ver).
+function sweepMessages() {
+  const now = Date.now();
+  for (const m of store.listMessages()) {
+    if ((m.status === "pending" || m.status === "delivered") &&
+        Date.parse(m.expiresAt) <= now) {
+      deleteMessageAudio(m);
+      const updated = store.updateMessage(m.id,
+        { status: "expired", expiredAt: new Date().toISOString(), file: null });
+      if (updated) pushMessageStatus(updated);
+    }
+  }
+  store.purgeMessages(now - voiceRetentionMs());
+}
+function pendingMessagesFor(normalized) {
+  sweepMessages();
+  return store.listMessages()
+    .filter((m) => m.recipientNormalized === normalized &&
+      (m.status === "pending" || m.status === "delivered"))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .map(messageSummary);
+}
+
+const presence = new Map(); // userId -> { name, role, lastSeen, sse:Set<res> }
+let speaker = null;         // userId transmitindo no canal GERAL
+const calls = new Map();    // callId -> chamada privada ativa
+const userCall = new Map(); // userId -> callId
 let seq = 0;                // sequência dos eventos
 const eventLog = [];        // últimos eventos (para long-polling)
 const waiters = new Set();  // requisições de poll aguardando
 
 // ---------- eventos ----------
+// `to` pode ser um userId ou lista de userIds (evento privado: só o par).
 function pushEvent(type, data = {}, { to = null, except = null } = {}) {
-  const event = { seq: ++seq, ts: new Date().toISOString(), type, to, except, ...data };
+  const recipients = to == null ? null : (Array.isArray(to) ? to : [to]);
+  const event = { seq: ++seq, ts: new Date().toISOString(), type, to: recipients, except, ...data };
   eventLog.push(event);
   if (eventLog.length > 500) eventLog.splice(0, eventLog.length - 500);
   const payload = `data: ${JSON.stringify(publicEvent(event))}\n\n`;
   for (const [id, p] of presence) {
-    if (to && id !== to) continue;
+    if (recipients && !recipients.includes(id)) continue;
     if (except && id === except) continue;
     for (const res of p.sse) res.write(payload);
   }
@@ -53,36 +158,90 @@ function pushEvent(type, data = {}, { to = null, except = null } = {}) {
 function publicEvent({ to, except, ...rest }) { return rest; }
 function eventsFor(userId, cursor) {
   return eventLog
-    .filter((e) => e.seq > cursor && (!e.to || e.to === userId) && e.except !== userId)
+    .filter((e) => e.seq > cursor && (!e.to || e.to.includes(userId)) && e.except !== userId)
     .map(publicEvent);
 }
 
-// ---------- presença ----------
-function usersOnline() {
-  return [...presence.entries()].map(([id, p]) => ({ id, name: p.name }));
+// ---------- presença / status ----------
+function statusOf(userId) {
+  if (userCall.has(userId)) return "private"; // em chamada privada (ocupado)
+  if (speaker === userId) return "speaking";
+  return "online";
 }
+function publicUser(id) {
+  const p = presence.get(id);
+  return p ? { id, name: p.name, role: p.role, status: statusOf(id) } : null;
+}
+function usersOnline() {
+  return [...presence.keys()].map(publicUser);
+}
+function pushStatus(userId) {
+  const u = publicUser(userId);
+  if (u) pushEvent("user-status", { user: u });
+}
+
+// ---------- chamada privada ----------
+function callSummary(call) {
+  if (!call) return null;
+  return {
+    id: call.id,
+    operator: publicUser(call.operatorId) || { id: call.operatorId, name: call.operatorName, role: "operator" },
+    target: publicUser(call.targetId) || { id: call.targetId, name: call.targetName, role: "collaborator" },
+    startedAt: call.startedAt,
+    deliveredAt: call.deliveredAt,
+    speaker: call.speaker, // quem transmite dentro do privado (ou null)
+  };
+}
+function currentCallOf(userId) {
+  const id = userCall.get(userId);
+  return id ? calls.get(id) || null : null;
+}
+function touchCall(call) { call.lastActivityAt = Date.now(); }
+
+function endCall(call, reason = "ended") {
+  if (!calls.has(call.id)) return;
+  calls.delete(call.id);
+  userCall.delete(call.operatorId);
+  userCall.delete(call.targetId);
+  const endedAt = new Date().toISOString();
+  store.updateCallLog(call.id, { endedAt, endReason: reason });
+  const summary = { ...callSummary(call), endedAt, reason };
+  // Só o par recebe o fim da chamada; o resto só vê o status voltar.
+  pushEvent("private-call-ended", { call: summary, reason },
+    { to: [call.operatorId, call.targetId] });
+  pushStatus(call.operatorId);
+  pushStatus(call.targetId);
+}
+
 function removeUser(userId, reason = "left") {
   const p = presence.get(userId);
   if (!p) return;
+  const call = currentCallOf(userId);
   presence.delete(userId);
   for (const [token, id] of sessions) if (id === userId) sessions.delete(token);
   if (speaker === userId) { speaker = null; pushEvent("floor", { speaker: null }); }
+  if (call) endCall(call, "peer-left");
   pushEvent("user-left", { userId, reason });
 }
+
+// Presença expirada + timeout de inatividade da chamada privada.
 setInterval(() => {
   const now = Date.now();
-  for (const [id, p] of presence) {
+  for (const [id, p] of [...presence]) {
     if (p.sse.size) p.lastSeen = now; // conexão SSE aberta = presente
     else if (now - p.lastSeen > STALE_MS) removeUser(id, "timeout");
   }
-}, 5000).unref();
+  for (const call of [...calls.values()])
+    if (now - call.lastActivityAt > privateTimeoutMs()) endCall(call, "timeout");
+  sweepMessages(); // expira mensagens de voz vencidas (apaga o áudio)
+}, 1000).unref();
 
 // ---------- HTTP helpers ----------
 function send(res, status, body, type = "application/json") {
   res.writeHead(status, {
     "Content-Type": type,
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Recipient-Name",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   });
   res.end(type === "application/json" ? JSON.stringify(body) : body);
@@ -95,6 +254,21 @@ function readBody(req) {
     let data = "";
     req.on("data", (c) => (data += c));
     req.on("end", () => { try { resolve(JSON.parse(data || "{}")); } catch { resolve({}); } });
+  });
+}
+// Corpo binário (áudio) com limite rígido: passou do máximo, descarta
+// o restante e sinaliza tooLarge sem guardar nada em memória além do teto.
+function readBinary(req, maxBytes) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0, tooLarge = false;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > maxBytes) { tooLarge = true; chunks.length = 0; return; }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve({ buffer: Buffer.concat(chunks), size, tooLarge }));
+    req.on("error", () => resolve({ buffer: Buffer.alloc(0), size, tooLarge }));
   });
 }
 function auth(req, url) {
@@ -121,9 +295,9 @@ const server = http.createServer(async (req, res) => {
   }
 
   // ----- APIs públicas -----
-  if (route === "GET /api/v1/health") return send(res, 200, { ok: true, version: "1.0.0" });
+  if (route === "GET /api/v1/health") return send(res, 200, { ok: true, version: VERSION });
 
-  // Configuração WebRTC para qualquer cliente (STUN/TURN via ambiente)
+  // Configuração para qualquer cliente (STUN/TURN e requisitos de entrada)
   if (route === "GET /api/v1/config") {
     const iceServers = [];
     const stun = (process.env.STUN_URLS || "stun:stun.l.google.com:19302").split(",").map((u) => u.trim()).filter(Boolean);
@@ -133,7 +307,21 @@ const server = http.createServer(async (req, res) => {
       username: process.env.TURN_USERNAME || "",
       credential: process.env.TURN_CREDENTIAL || "",
     });
-    return send(res, 200, { iceServers, pinRequired: !!process.env.ROOM_PIN });
+    return send(res, 200, {
+      version: VERSION,
+      iceServers,
+      pinRequired: !!process.env.ROOM_PIN,
+      // false = OPERATOR_PASSWORD não definida no servidor: papel central
+      // indisponível (sem senha padrão, por segurança).
+      operatorAvailable: !!process.env.OPERATOR_PASSWORD,
+      privateCallTimeoutMs: privateTimeoutMs(),
+      voiceMessage: {
+        maxBytes: voiceMaxBytes(),
+        ttlMs: voiceTtlMs(),
+        maxDurationSec: VOICE_MAX_DURATION_SEC,
+        mimeTypes: Object.keys(VOICE_FORMATS),
+      },
+    });
   }
 
   if (route === "GET /api/v1/room") {
@@ -141,33 +329,59 @@ const server = http.createServer(async (req, res) => {
     return send(res, 200, { room: state.room, online: usersOnline(), speaker });
   }
 
-  // Colaborador coloca o nome e entra na sala
+  // Entrar na sala: colaborador (nome + PIN da sala) ou central
+  // (role:"operator" + senha do operador; não usa o PIN da sala).
   if (route === "POST /api/v1/join") {
-    const { name, pin } = await readBody(req);
-    const clean = String(name || "").trim().slice(0, 30);
+    const { name, pin, role, password } = await readBody(req);
+    const clean = String(name || "").trim().replace(/\s+/g, " ").slice(0, 30);
     if (!clean) return fail(res, 400, "invalid_name", "informe um nome");
+    const asOperator = role === "operator";
+    if (role !== undefined && !["collaborator", "operator"].includes(role))
+      return fail(res, 400, "invalid_role", "role deve ser collaborator ou operator");
+    if (asOperator && !process.env.OPERATOR_PASSWORD)
+      return fail(res, 403, "operator_unavailable",
+        "papel de operador indisponível: defina OPERATOR_PASSWORD no servidor");
     const ip = req.socket.remoteAddress || "?";
-    const att = pinAttempts.get(ip);
+    const attKey = ip + (asOperator ? ":operator" : ":pin");
+    const att = pinAttempts.get(attKey);
     if (att && att.until > Date.now())
-      return fail(res, 429, "too_many_attempts", "muitas tentativas de PIN; aguarde um minuto");
-    if (!pinOk(pin)) {
+      return fail(res, 429, "too_many_attempts", "muitas tentativas; aguarde um minuto");
+    const credentialOk = asOperator
+      ? secretOk(password, process.env.OPERATOR_PASSWORD)
+      : pinOk(pin);
+    if (!credentialOk) {
       const count = (att?.count || 0) + 1;
-      pinAttempts.set(ip, { count, until: count >= 5 ? Date.now() + 60000 : 0 });
-      return fail(res, 401, "invalid_pin", "PIN da sala incorreto");
+      pinAttempts.set(attKey, { count, until: count >= 5 ? Date.now() + 60000 : 0 });
+      return asOperator
+        ? fail(res, 401, "invalid_operator_password", "senha do operador incorreta")
+        : fail(res, 401, "invalid_pin", "PIN da sala incorreto");
     }
-    pinAttempts.delete(ip);
+    pinAttempts.delete(attKey);
     const id = crypto.randomUUID();
     const token = crypto.randomBytes(24).toString("hex");
-    const state = store.upsertUser({ id, name: clean, lastSeen: new Date().toISOString() });
+    const userRole = asOperator ? "operator" : "collaborator";
+    const state = store.upsertUser({ id, name: clean, role: userRole, lastSeen: new Date().toISOString() });
     sessions.set(token, id);
-    presence.set(id, { name: clean, lastSeen: Date.now(), sse: new Set() });
-    pushEvent("user-joined", { user: { id, name: clean } }, { except: id });
+    presence.set(id, { name: clean, role: userRole, lastSeen: Date.now(), sse: new Set() });
+    const user = publicUser(id);
+    // Cadastro leve: colaborador que já entrou pode receber mensagem
+    // de voz pelo nome mesmo offline depois.
+    if (!asOperator)
+      store.upsertKnownName(clean, normalizeName(clean), new Date().toISOString());
+    pushEvent("user-joined", { user }, { except: id });
+    // Mensagens de voz aguardando este nome: o cliente toca em
+    // sequência automaticamente, sem interação (ver docs/API.md).
+    const pendingMessages = asOperator ? [] : pendingMessagesFor(normalizeName(clean));
+    if (pendingMessages.length)
+      pushEvent("voice-messages-pending", { messages: pendingMessages }, { to: id });
     return send(res, 200, {
-      user: { id, name: clean },
+      user,
       token,
       room: state.room,
       peers: usersOnline().filter((u) => u.id !== id),
       speaker,
+      privateCall: null,
+      pendingMessages,
       cursor: seq,
     });
   }
@@ -177,11 +391,20 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname.startsWith("/api/v1/") && !me)
     return fail(res, 401, "unauthorized", "token inválido ou sessão expirada; entre novamente");
   if (me) presence.get(me).lastSeen = Date.now();
+  const myRole = me ? presence.get(me).role : null;
 
   if (route === "POST /api/v1/leave") { removeUser(me); return send(res, 200, { ok: true }); }
-  if (route === "POST /api/v1/heartbeat") return send(res, 200, { ok: true, speaker });
-  if (route === "GET /api/v1/presence") return send(res, 200, { online: usersOnline(), speaker });
-  if (route === "GET /api/v1/ptt") return send(res, 200, { speaker });
+  if (route === "POST /api/v1/heartbeat")
+    return send(res, 200, { ok: true, speaker, status: statusOf(me),
+      privateCall: callSummary(currentCallOf(me)) });
+  if (route === "GET /api/v1/presence")
+    return send(res, 200, { online: usersOnline(), speaker, me: publicUser(me),
+      privateCall: callSummary(currentCallOf(me)) });
+  if (route === "GET /api/v1/ptt") {
+    const call = currentCallOf(me);
+    return send(res, 200, { speaker, privateSpeaker: call ? call.speaker : null,
+      privateCall: callSummary(call) });
+  }
 
   // Eventos via SSE (web e plataformas com suporte)
   if (route === "GET /api/v1/events") {
@@ -189,7 +412,10 @@ const server = http.createServer(async (req, res) => {
       "Content-Type": "text/event-stream", "Cache-Control": "no-cache",
       Connection: "keep-alive", "Access-Control-Allow-Origin": "*",
     });
-    res.write(`data: ${JSON.stringify({ seq, type: "connected", speaker })}\n\n`);
+    res.write(`data: ${JSON.stringify({ seq, type: "connected", speaker,
+      privateCall: callSummary(currentCallOf(me)),
+      pendingMessages: presence.get(me).role === "operator"
+        ? [] : pendingMessagesFor(normalizeName(presence.get(me).name)) })}\n\n`);
     presence.get(me).sse.add(res);
     const ping = setInterval(() => res.write(": ping\n\n"), 25000);
     req.on("close", () => { clearInterval(ping); presence.get(me)?.sse.delete(res); });
@@ -215,25 +441,352 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // Sinalização WebRTC entre clientes (offer/answer/ice)
+  // Sinalização WebRTC entre clientes (offer/answer/ice).
+  // Em chamada privada, sinalização só entre o par: nada vaza para terceiros
+  // nem do canal geral para quem está em privado.
   if (route === "POST /api/v1/signal") {
     const { to, kind, data } = await readBody(req);
     if (!["offer", "answer", "ice"].includes(kind)) return fail(res, 400, "invalid_kind", "kind deve ser offer, answer ou ice");
     if (!presence.has(to)) return fail(res, 404, "peer_offline", "usuário destino não está na sala");
-    pushEvent("signal", { from: me, kind, data }, { to });
+    const myCall = currentCallOf(me);
+    const peerCall = currentCallOf(to);
+    const sameCall = myCall && peerCall && myCall.id === peerCall.id;
+    if ((myCall || peerCall) && !sameCall)
+      return fail(res, 403, "private_call", "sinalização bloqueada: um dos lados está em chamada privada");
+    if (sameCall) touchCall(myCall);
+    pushEvent("signal", { from: me, kind, data, scope: sameCall ? "private" : "general" }, { to });
     return send(res, 200, { ok: true });
   }
 
-  // Apertar / soltar o botão de falar
-  if (route === "POST /api/v1/ptt/start") {
-    if (speaker && speaker !== me) return send(res, 200, { granted: false, speaker });
-    speaker = me;
-    pushEvent("floor", { speaker });
-    return send(res, 200, { granted: true, speaker });
+  // ----- Chamada privada central -> colaborador -----
+  // Iniciar (somente operador). Prioridade: libera o floor geral do alvo
+  // (e do operador) mesmo se estiverem falando no canal geral.
+  if (route === "POST /api/v1/calls/private") {
+    if (myRole !== "operator")
+      return fail(res, 403, "operator_only", "somente o operador da central inicia chamada privada");
+    const { targetId } = await readBody(req);
+    const target = presence.get(targetId);
+    if (!target) return fail(res, 404, "peer_offline", "colaborador não está na sala");
+    if (targetId === me || target.role !== "collaborator")
+      return fail(res, 400, "invalid_target", "o destino deve ser um colaborador");
+    if (userCall.has(me)) return fail(res, 409, "operator_busy", "você já está em uma chamada privada");
+    if (userCall.has(targetId)) return fail(res, 409, "target_busy", "colaborador já está em chamada privada");
+
+    if (speaker === targetId || speaker === me) {
+      speaker = null;
+      pushEvent("floor", { speaker: null });
+    }
+    const call = {
+      id: crypto.randomUUID(),
+      operatorId: me, operatorName: presence.get(me).name,
+      targetId, targetName: target.name,
+      startedAt: new Date().toISOString(),
+      deliveredAt: null,
+      speaker: null,
+      lastActivityAt: Date.now(),
+    };
+    calls.set(call.id, call);
+    userCall.set(me, call.id);
+    userCall.set(targetId, call.id);
+    store.appendCallLog({
+      id: call.id,
+      operator: { id: me, name: call.operatorName },
+      target: { id: targetId, name: call.targetName },
+      startedAt: call.startedAt, deliveredAt: null, endedAt: null, endReason: null,
+    });
+    const summary = callSummary(call);
+    // Alvo: tocar bipe e abrir o áudio automaticamente (sem interação).
+    pushEvent("private-call-incoming", { call: summary }, { to: targetId });
+    pushEvent("private-call-started", { call: summary }, { to: me });
+    // Demais: só o status público muda, sem conteúdo nem destino revelado
+    // além de "em privado".
+    pushStatus(me);
+    pushStatus(targetId);
+    return send(res, 201, { call: summary });
   }
-  if (route === "POST /api/v1/ptt/stop") {
-    if (speaker === me) { speaker = null; pushEvent("floor", { speaker: null }); }
-    return send(res, 200, { granted: false, speaker });
+
+  if (route === "GET /api/v1/calls/current")
+    return send(res, 200, { call: callSummary(currentCallOf(me)) });
+
+  // Histórico de chamadas (quem chamou quem, início/fim/entrega; sem áudio).
+  if (route === "GET /api/v1/calls/history") {
+    if (myRole !== "operator")
+      return fail(res, 403, "operator_only", "histórico somente para o operador da central");
+    return send(res, 200, { calls: store.load().callLog || [] });
+  }
+
+  const callMatch = url.pathname.match(/^\/api\/v1\/calls\/([^/]+)\/(end|delivered|ptt\/start|ptt\/stop)$/);
+  if (req.method === "POST" && callMatch) {
+    const call = calls.get(callMatch[1]);
+    if (!call) return fail(res, 404, "call_not_found", "chamada não encontrada ou já encerrada");
+    if (me !== call.operatorId && me !== call.targetId)
+      return fail(res, 403, "not_participant", "você não participa desta chamada");
+    const action = callMatch[2];
+
+    if (action === "delivered") {
+      if (me !== call.targetId)
+        return fail(res, 403, "target_only", "só o colaborador confirma a entrega");
+      if (!call.deliveredAt) {
+        call.deliveredAt = new Date().toISOString();
+        store.updateCallLog(call.id, { deliveredAt: call.deliveredAt });
+        pushEvent("private-call-delivered", { call: callSummary(call) }, { to: call.operatorId });
+      }
+      touchCall(call);
+      return send(res, 200, { ok: true, call: callSummary(call) });
+    }
+    if (action === "end") {
+      endCall(call, me === call.operatorId ? "operator-ended" : "target-ended");
+      return send(res, 200, { ok: true });
+    }
+    // PTT dentro do privado: floor próprio da chamada. A central tem
+    // prioridade: se o colaborador estiver respondendo, o operador toma
+    // o floor ao apertar; o colaborador só fala com o floor livre.
+    if (action === "ptt/start") {
+      touchCall(call);
+      if (call.speaker && call.speaker !== me && me !== call.operatorId)
+        return send(res, 200, { granted: false, scope: "private", callId: call.id, speaker: call.speaker });
+      call.speaker = me;
+      pushEvent("private-floor", { callId: call.id, speaker: me },
+        { to: [call.operatorId, call.targetId] });
+      return send(res, 200, { granted: true, scope: "private", callId: call.id, speaker: me });
+    }
+    if (action === "ptt/stop") {
+      touchCall(call);
+      if (call.speaker === me) {
+        call.speaker = null;
+        pushEvent("private-floor", { callId: call.id, speaker: null },
+          { to: [call.operatorId, call.targetId] });
+      }
+      return send(res, 200, { granted: false, scope: "private", callId: call.id, speaker: call.speaker });
+    }
+  }
+
+  // ----- Mensagem de voz gravada central -> colaborador (online/offline) -----
+  // Enviar: POST /api/v1/messages?to=<nome> com o áudio binário no corpo
+  // e Content-Type do formato (audio/webm, audio/ogg, audio/mp4,
+  // audio/mpeg, audio/wav). Sem multipart, sem dependências: qualquer
+  // plataforma (Android incluso) manda os bytes direto.
+  if (route === "POST /api/v1/messages") {
+    if (myRole !== "operator") {
+      req.resume();
+      return fail(res, 403, "operator_only", "somente o operador da central envia mensagem de voz");
+    }
+    const recipientName = String(
+      url.searchParams.get("to") || req.headers["x-recipient-name"] || ""
+    ).trim().replace(/\s+/g, " ").slice(0, 30);
+    const recipientNormalized = normalizeName(recipientName);
+    if (!recipientNormalized) {
+      req.resume();
+      return fail(res, 400, "invalid_recipient", "informe o destinatário em ?to=<nome>");
+    }
+    if (recipientNormalized === normalizeName(presence.get(me).name)) {
+      req.resume();
+      return fail(res, 400, "invalid_recipient", "a central não envia mensagem para si mesma");
+    }
+    const mime = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+    const format = VOICE_FORMATS[mime];
+    if (!format) {
+      req.resume();
+      return fail(res, 415, "unsupported_audio",
+        `Content-Type deve ser um de: ${Object.keys(VOICE_FORMATS).join(", ")}`);
+    }
+    const { buffer, size, tooLarge } = await readBinary(req, voiceMaxBytes());
+    if (tooLarge)
+      return fail(res, 413, "message_too_large",
+        `áudio acima do limite de ${voiceMaxBytes()} bytes`);
+    if (!size)
+      return fail(res, 400, "empty_audio", "corpo vazio: envie os bytes do áudio");
+    if (!format.magic(buffer))
+      return fail(res, 415, "unsupported_audio",
+        "o conteúdo não corresponde ao formato de áudio declarado");
+
+    const id = crypto.randomUUID();
+    const file = `${id}.${format.ext}`; // nome gerado pelo servidor
+    fs.mkdirSync(store.MESSAGES_DIR, { recursive: true });
+    fs.writeFileSync(path.join(store.MESSAGES_DIR, file), buffer);
+    const now = new Date();
+    const message = store.addMessage({
+      id,
+      sender: { id: me, name: presence.get(me).name },
+      recipient: recipientName,
+      recipientNormalized,
+      createdAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + voiceTtlMs()).toISOString(),
+      sizeBytes: size,
+      mime,
+      status: "pending", // pending -> delivered -> played | cancelled | expired
+      deliveredAt: null, playedAt: null, cancelledAt: null, expiredAt: null,
+      file,
+    });
+    // Nome passa a ser conhecido: dá para enviar de novo com ele offline.
+    store.upsertKnownName(recipientName, recipientNormalized, null);
+    const summary = messageSummary(message);
+    // Destinatário online (mesmo nome): avisa na hora para tocar sozinho.
+    const onlineTargets = [...presence]
+      .filter(([, p]) => p.role === "collaborator" &&
+        normalizeName(p.name) === recipientNormalized)
+      .map(([uid]) => uid);
+    if (onlineTargets.length)
+      pushEvent("voice-message-pending", { message: summary }, { to: onlineTargets });
+    pushMessageStatus(message);
+    return send(res, 201, { message: summary });
+  }
+
+  // Nomes conhecidos (para a central escolher destinatário offline).
+  if (route === "GET /api/v1/known-names") {
+    if (myRole !== "operator")
+      return fail(res, 403, "operator_only", "nomes conhecidos somente para o operador da central");
+    const onlineNormalized = new Set([...presence.values()]
+      .filter((p) => p.role === "collaborator").map((p) => normalizeName(p.name)));
+    return send(res, 200, { names: store.listKnownNames().map((k) => ({
+      name: k.name, lastSeen: k.lastSeen, online: onlineNormalized.has(k.normalized),
+    })) });
+  }
+
+  // Pendentes do próprio usuário (destinatário), mais antigas primeiro.
+  if (route === "GET /api/v1/messages/pending")
+    return send(res, 200, {
+      messages: pendingMessagesFor(normalizeName(presence.get(me).name)),
+    });
+
+  // Status geral para a central (pendente/entregue/ouvida/expirada/cancelada).
+  if (route === "GET /api/v1/messages") {
+    if (myRole !== "operator")
+      return fail(res, 403, "operator_only", "status geral somente para o operador da central");
+    sweepMessages();
+    const status = url.searchParams.get("status");
+    const limit = Math.min(Number(url.searchParams.get("limit") || 100), 500);
+    const messages = store.listMessages()
+      .filter((m) => !status || m.status === status)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit).map(messageSummary);
+    return send(res, 200, { messages });
+  }
+
+  const msgMatch = url.pathname.match(
+    /^\/api\/v1\/messages\/([^/]+)(?:\/(audio|delivered|played|cancel))?$/);
+  if (msgMatch && (req.method === "GET" || req.method === "POST")) {
+    sweepMessages();
+    const message = store.getMessage(msgMatch[1]);
+    if (!message) return fail(res, 404, "message_not_found", "mensagem não encontrada");
+    const action = msgMatch[2] || null;
+    const isRecipient =
+      normalizeName(presence.get(me).name) === message.recipientNormalized;
+
+    // Status de uma mensagem: central ou o próprio destinatário.
+    if (!action && req.method === "GET") {
+      if (myRole !== "operator" && !isRecipient)
+        return fail(res, 403, "not_recipient", "mensagem de outro destinatário");
+      return send(res, 200, { message: messageSummary(message) });
+    }
+
+    // Baixar/ouvir o áudio: somente o destinatário. Baixar marca delivered.
+    if (action === "audio" && req.method === "GET") {
+      if (!isRecipient)
+        return fail(res, 403, "not_recipient", "só o destinatário baixa o áudio");
+      if (message.status === "expired")
+        return fail(res, 410, "message_expired", "mensagem expirada antes de ser ouvida");
+      if (message.status === "played" || message.status === "cancelled" || !message.file)
+        return fail(res, 410, "message_unavailable", "áudio não está mais disponível");
+      const full = messageFilePath(message);
+      if (!full || !fs.existsSync(full))
+        return fail(res, 410, "message_unavailable", "áudio não está mais disponível");
+      let current = message;
+      if (message.status === "pending") {
+        current = store.updateMessage(message.id,
+          { status: "delivered", deliveredAt: new Date().toISOString() }) || message;
+        pushMessageStatus(current);
+      }
+      const audio = fs.readFileSync(full);
+      res.writeHead(200, {
+        "Content-Type": message.mime,
+        "Content-Length": audio.length,
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+      });
+      return res.end(audio);
+    }
+
+    // Confirmações do destinatário: delivered (baixou/começou) e
+    // played (terminou de ouvir; o áudio é apagado do servidor).
+    if ((action === "delivered" || action === "played") && req.method === "POST") {
+      if (!isRecipient)
+        return fail(res, 403, "not_recipient", "só o destinatário confirma a mensagem");
+      if (message.status === "expired")
+        return fail(res, 410, "message_expired", "mensagem expirada antes de ser ouvida");
+      if (message.status === "cancelled")
+        return fail(res, 410, "message_unavailable", "mensagem cancelada pela central");
+      let current = message;
+      if (action === "delivered" && message.status === "pending")
+        current = store.updateMessage(message.id,
+          { status: "delivered", deliveredAt: new Date().toISOString() }) || message;
+      if (action === "played" && message.status !== "played") {
+        deleteMessageAudio(message);
+        current = store.updateMessage(message.id, {
+          status: "played",
+          deliveredAt: message.deliveredAt || new Date().toISOString(),
+          playedAt: new Date().toISOString(),
+          file: null,
+        }) || message;
+      }
+      pushMessageStatus(current);
+      return send(res, 200, { ok: true, message: messageSummary(current) });
+    }
+
+    // Cancelar: somente a central, somente enquanto pendente.
+    if (action === "cancel" && req.method === "POST") {
+      if (myRole !== "operator")
+        return fail(res, 403, "operator_only", "somente o operador da central cancela mensagem");
+      if (message.status !== "pending")
+        return fail(res, 409, "not_pending",
+          `só dá para cancelar mensagem pendente (atual: ${message.status})`);
+      deleteMessageAudio(message);
+      const current = store.updateMessage(message.id, {
+        status: "cancelled", cancelledAt: new Date().toISOString(), file: null,
+      }) || message;
+      pushMessageStatus(current);
+      return send(res, 200, { ok: true, message: messageSummary(current) });
+    }
+    return fail(res, 404, "not_found", "rota não encontrada");
+  }
+
+  // Apertar / soltar o botão de falar. Se estiver em chamada privada,
+  // o mesmo botão responde dentro do privado (floor da chamada);
+  // senão, é o floor do canal geral, como antes.
+  if (route === "POST /api/v1/ptt/start" || route === "POST /api/v1/ptt/stop") {
+    const call = currentCallOf(me);
+    if (call) {
+      const action = route.endsWith("/start") ? "ptt/start" : "ptt/stop";
+      touchCall(call);
+      if (action === "ptt/start") {
+        if (call.speaker && call.speaker !== me && me !== call.operatorId)
+          return send(res, 200, { granted: false, scope: "private", callId: call.id, speaker: call.speaker });
+        call.speaker = me;
+        pushEvent("private-floor", { callId: call.id, speaker: me },
+          { to: [call.operatorId, call.targetId] });
+        return send(res, 200, { granted: true, scope: "private", callId: call.id, speaker: me });
+      }
+      if (call.speaker === me) {
+        call.speaker = null;
+        pushEvent("private-floor", { callId: call.id, speaker: null },
+          { to: [call.operatorId, call.targetId] });
+      }
+      return send(res, 200, { granted: false, scope: "private", callId: call.id, speaker: call.speaker });
+    }
+    if (route === "POST /api/v1/ptt/start") {
+      if (speaker && speaker !== me)
+        return send(res, 200, { granted: false, scope: "general", speaker });
+      speaker = me;
+      pushEvent("floor", { speaker });
+      pushStatus(me);
+      return send(res, 200, { granted: true, scope: "general", speaker });
+    }
+    if (speaker === me) {
+      speaker = null;
+      pushEvent("floor", { speaker: null });
+      pushStatus(me);
+    }
+    return send(res, 200, { granted: false, scope: "general", speaker });
   }
 
   return fail(res, 404, "not_found", "rota não encontrada");
@@ -246,6 +799,8 @@ if (require.main === module) {
     for (const nets of Object.values(os.networkInterfaces()))
       for (const net of nets || [])
         if (net.family === "IPv4" && !net.internal) console.log(`Na rede local:    http://${net.address}:${PORT}`);
+    if (!process.env.OPERATOR_PASSWORD)
+      console.log("Aviso: OPERATOR_PASSWORD não definida — papel de operador (central) indisponível.");
   });
 }
 module.exports = server;

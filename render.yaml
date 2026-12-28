@@ -24,3 +24,11 @@ services:
         sync: false
       - key: TURN_CREDENTIAL
         sync: false
+      # Senha da central (operador). Sem ela, ninguém entra como operador.
+      - key: OPERATOR_PASSWORD
+        sync: false
+      # Mensagem de voz da central (valores padrão; ajuste se quiser)
+      - key: VOICE_MESSAGE_MAX_BYTES
+        value: "2097152"
+      - key: VOICE_MESSAGE_TTL_MS
+        value: "86400000"

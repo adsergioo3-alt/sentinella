@@ -3,16 +3,8 @@
     "id": "geral",
     "name": "Sala Geral"
   },
-  "users": [
-    {
-      "id": "1e4b75bf-97ad-467e-8964-fa203e44fbd7",
-      "name": "Adriano",
-      "lastSeen": "2026-12-28T07:58:39.190Z"
-    },
-    {
-      "id": "27cbbaa9-5af6-49fc-aef4-898cc78a7dff",
-      "name": "Eli",
-      "lastSeen": "2026-12-28T07:58:39.198Z"
-    }
-  ]
+  "users": [],
+  "callLog": [],
+  "knownNames": [],
+  "messages": []
 }

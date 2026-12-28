@@ -1,14 +1,44 @@
 * { box-sizing: border-box; font-family: system-ui, sans-serif; }
 body { margin: 0; background: #111827; color: #f9fafb; display: grid; place-items: center; min-height: 100vh; }
-main { width: min(420px, 92vw); text-align: center; padding: 24px; }
-input { width: 100%; padding: 14px; font-size: 18px; border-radius: 12px; border: none; margin-bottom: 12px; }
+main { width: min(440px, 92vw); text-align: center; padding: 24px; }
+input[type="text"], input[type="password"] { width: 100%; padding: 14px; font-size: 18px; border-radius: 12px; border: none; margin-bottom: 12px; }
 button { cursor: pointer; border: none; border-radius: 12px; }
 #joinBtn { width: 100%; padding: 14px; font-size: 18px; background: #2563eb; color: #fff; }
-#users { list-style: none; padding: 0; }
-#users li { background: #1f2937; margin: 6px 0; padding: 10px; border-radius: 10px; }
+.roleRow { display: flex; gap: 16px; justify-content: center; margin-bottom: 12px; font-size: 16px; }
+.roleRow label { cursor: pointer; }
+.roleRow input { width: auto; margin: 0 4px 0 0; }
+#users { list-style: none; padding: 0; text-align: left; }
+#users li { background: #1f2937; margin: 6px 0; padding: 10px; border-radius: 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 #users li.speaking { outline: 3px solid #22c55e; }
+#users li.private { outline: 3px solid #f59e0b; }
+#users .badge { font-size: 13px; color: #d1d5db; }
+#users button { background: #b45309; color: #fff; padding: 8px 12px; font-size: 14px; white-space: nowrap; }
+#privateBox { background: #451a03; border: 2px solid #f59e0b; border-radius: 12px; padding: 12px; margin: 12px 0; }
+#privateBox p { margin: 0 0 10px; font-size: 17px; font-weight: bold; }
+#endCallBtn { background: #dc2626; color: #fff; padding: 10px 16px; font-size: 15px; }
 #pttBtn { width: 220px; height: 220px; border-radius: 50%; font-size: 20px; font-weight: bold;
   background: #374151; color: #fff; margin-top: 16px; touch-action: none; user-select: none; -webkit-user-select: none; }
 #pttBtn:disabled { opacity: .45; }
 #pttBtn.transmitting { background: #dc2626; }
+body.in-private #pttBtn { background: #92400e; }
+body.in-private #pttBtn.transmitting { background: #dc2626; }
 .hint { color: #9ca3af; font-size: 14px; }
+#voiceBox { background: #052e16; border: 2px solid #22c55e; border-radius: 12px; padding: 12px; margin: 12px 0; }
+#voiceBox p { margin: 0 0 10px; font-size: 17px; font-weight: bold; }
+#playVoiceBtn { background: #16a34a; color: #fff; padding: 14px 20px; font-size: 17px; width: 100%; }
+#operatorBox { text-align: left; background: #1f2937; border-radius: 12px; padding: 14px; margin: 12px 0; }
+#operatorBox h2, #operatorBox h3 { margin: 4px 0 8px; font-size: 17px; }
+#operatorBox .row { display: flex; gap: 8px; }
+#recordBtn { flex: 1; background: #2563eb; color: #fff; padding: 12px; font-size: 16px; }
+#recordBtn.recording { background: #dc2626; }
+#cancelRecordBtn { background: #374151; color: #fff; padding: 12px; font-size: 15px; }
+#sentMessages { list-style: none; padding: 0; margin: 0; }
+#sentMessages li { background: #111827; margin: 6px 0; padding: 8px 10px; border-radius: 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; }
+#sentMessages button { background: #374151; color: #fff; padding: 6px 10px; font-size: 13px; white-space: nowrap; }
+#users button.voiceBtn { background: #1d4ed8; }
+
+.versionBadge { display: inline-block; vertical-align: middle; font-size: 13px; font-weight: bold;
+  background: #1d4ed8; color: #fff; border-radius: 999px; padding: 3px 10px; }
+#versionFooter { margin-top: 20px; opacity: .75; }

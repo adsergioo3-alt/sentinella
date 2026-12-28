@@ -8,22 +8,52 @@
 </head>
 <body>
   <main>
-    <h1>📻 Sentinela PTT</h1>
+    <h1>📻 Sentinela PTT <span id="versionBadge" class="versionBadge" title="Versão do Sentinela PTT">v…</span></h1>
     <p id="room">Sala Geral</p>
 
     <section id="joinBox">
       <input id="name" type="text" placeholder="Seu nome" maxlength="30">
+      <div class="roleRow" role="radiogroup" aria-label="Tipo de entrada">
+        <label><input type="radio" name="role" value="collaborator" checked> Colaborador</label>
+        <label id="operatorLabel"><input type="radio" name="role" value="operator"> Central (operador)</label>
+      </div>
       <input id="pin" type="password" inputmode="numeric" placeholder="PIN da sala" maxlength="12" hidden>
+      <input id="operatorPassword" type="password" placeholder="Senha do operador" maxlength="64" hidden>
+      <p id="operatorNote" class="hint" hidden>Central indisponível neste servidor
+        (OPERATOR_PASSWORD não definida).</p>
       <button id="joinBtn">Entrar na sala</button>
     </section>
 
     <section id="radioBox" hidden>
       <p id="status">Conectando…</p>
+      <div id="privateBox" hidden>
+        <p id="privateText"></p>
+        <button id="endCallBtn">Encerrar chamada privada</button>
+      </div>
+      <div id="voiceBox" hidden>
+        <p id="voiceText"></p>
+        <button id="playVoiceBtn" hidden>▶️ Ouvir mensagens da central</button>
+      </div>
+      <section id="operatorBox" hidden>
+        <h2>Mensagem de voz da central</h2>
+        <p class="hint">Grave e envie para um colaborador pelo nome — online ou
+          offline. Ele ouve automaticamente ao entrar, sem tocar em nada.</p>
+        <input id="voiceTo" type="text" placeholder="Nome do colaborador" maxlength="30" list="knownNames">
+        <datalist id="knownNames"></datalist>
+        <div class="row">
+          <button id="recordBtn">⏺️ Gravar mensagem</button>
+          <button id="cancelRecordBtn" hidden>Cancelar gravação</button>
+        </div>
+        <p id="recordStatus" class="hint"></p>
+        <h3>Mensagens enviadas</h3>
+        <ul id="sentMessages"></ul>
+      </section>
       <h2>Na sala</h2>
       <ul id="users"></ul>
       <button id="pttBtn" disabled>🎙️ SEGURE PARA FALAR</button>
-      <p class="hint">Segure o botão (ou a tecla espaço) para transmitir. Solte para ouvir.</p>
+      <p class="hint" id="pttHint">Segure o botão (ou a tecla espaço) para transmitir. Solte para ouvir.</p>
     </section>
+    <footer id="versionFooter" class="hint">Sentinela PTT</footer>
   </main>
   <div id="audios"></div>
   <script src="app.js"></script>
