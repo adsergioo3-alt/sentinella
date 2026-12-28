@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Sentinela PTT — Sala Geral</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <h1>📻 Sentinela PTT</h1>
+    <p id="room">Sala Geral</p>
+
+    <section id="joinBox">
+      <input id="name" type="text" placeholder="Seu nome" maxlength="30">
+      <input id="pin" type="password" inputmode="numeric" placeholder="PIN da sala" maxlength="12" hidden>
+      <button id="joinBtn">Entrar na sala</button>
+    </section>
+
+    <section id="radioBox" hidden>
+      <p id="status">Conectando…</p>
+      <h2>Na sala</h2>
+      <ul id="users"></ul>
+      <button id="pttBtn" disabled>🎙️ SEGURE PARA FALAR</button>
+      <p class="hint">Segure o botão (ou a tecla espaço) para transmitir. Solte para ouvir.</p>
+    </section>
+  </main>
+  <div id="audios"></div>
+  <script src="app.js"></script>
+</body>
+</html>
