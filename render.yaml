@@ -1,0 +1,26 @@
+# Blueprint do Render: https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: sentinela-ptt
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # STUN gratuito (ajuda o áudio WebRTC a atravessar redes diferentes)
+      - key: STUN_URLS
+        value: stun:stun.l.google.com:19302
+      # TURN é opcional (redes muito fechadas). Preencha no painel do Render
+      # se um dia contratar/configurar um servidor TURN:
+      # PIN de entrada na sala (defina no painel do Render)
+      - key: ROOM_PIN
+        sync: false
+      - key: TURN_URL
+        sync: false
+      - key: TURN_USERNAME
+        sync: false
+      - key: TURN_CREDENTIAL
+        sync: false
