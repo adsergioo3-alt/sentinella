@@ -1,5 +1,12 @@
-# Sentinela PTT 📻 — v1.5.0
+# Sentinela PTT 📻 — v1.5.1
 
+> **v1.5.1:** correção a partir dos logs reais de 2026-12-29 — peer
+> WebRTC idempotente por sessão (um `RTCPeerConnection` por par, offer
+> única, sem candidatos duplicados), log com id curto de cada sessão
+> para diferenciar duas sessões com o mesmo nome, e resumo ICE após
+> 6s/15s (estados e tipos de candidato dos dois lados; sem candidato
+> relay/TURN e sem conectar, avisa que NAT fechado é o suspeito).
+>
 > **v1.5.0:** modal de **logs de diagnóstico** no cliente web — botão
 > discreto "📋 Logs" sempre visível (canto inferior direito) abre um
 > modal com as últimas 300 entradas da sessão (horário, nível

@@ -50,9 +50,12 @@ function logMsg(level, message) {
 const logInfo = (m) => logMsg("info", m);
 const logWarn = (m) => logMsg("aviso", m);
 const logError = (m) => logMsg("erro", m);
+function shortId(id) { return String(id || "?").slice(0, 6); }
 function peerLabel(id) {
+  // Nome + id curto da sessão: duas sessões podem ter o mesmo nome
+  // (ex.: central no PTTZap e web aberta) e o log precisa diferenciar.
   const u = users.get(id);
-  return u ? `${u.name}` : `par ${String(id).slice(0, 6)}…`;
+  return u ? `${u.name} [${shortId(id)}]` : `par [${shortId(id)}]`;
 }
 function renderLogs() {
   const view = $("logsView");
@@ -226,6 +229,38 @@ function applyRouting() {
 
 const iceLocalCount = new Map();  // peerId -> candidatos ICE locais gerados
 const iceRemoteCount = new Map(); // peerId -> candidatos ICE recebidos
+const iceLocalTypes = new Map();  // peerId -> Set("host/udp", "srflx/udp", "relay/udp"…)
+const iceRemoteTypes = new Map();
+function noteIceType(map, peerId, kind) {
+  if (!map.has(peerId)) map.set(peerId, new Set());
+  map.get(peerId).add(kind);
+}
+// Resumo de diagnóstico se a ligação não fechar: após 6s e 15s da
+// criação do peer, registra estados e tipos de candidato dos dois
+// lados. Sem candidato relay (TURN) e sem connected, o suspeito é
+// NAT/rede fechada entre os aparelhos — o servidor só sinaliza.
+function scheduleIceWatchdog(peerId, pc) {
+  for (const delay of [6000, 15000]) {
+    setTimeout(() => {
+      if (peers.get(peerId) !== pc) return; // peer já fechado/trocado
+      const ok = ["connected", "completed"].includes(pc.iceConnectionState);
+      const types = (m) => [...(m.get(peerId) || [])].join(",") || "nenhum";
+      const summary = `WebRTC ${peerLabel(peerId)}: resumo após ${delay / 1000}s — ` +
+        `ICE=${pc.iceConnectionState}, conexão=${pc.connectionState}, ` +
+        `sinalização=${pc.signalingState}, candidatos locais=${iceLocalCount.get(peerId) || 0} ` +
+        `(${types(iceLocalTypes)}), remotos=${iceRemoteCount.get(peerId) || 0} ` +
+        `(${types(iceRemoteTypes)}), fila ICE pendente=${(pendingIce.get(peerId) || []).length}.`;
+      if (ok) { logInfo(summary + " Ligação de voz fechada ✅"); return; }
+      logWarn(summary);
+      const hasRelay = [...(iceLocalTypes.get(peerId) || []), ...(iceRemoteTypes.get(peerId) || [])]
+        .some((t) => t.startsWith("relay"));
+      if (!hasRelay)
+        logWarn(`WebRTC ${peerLabel(peerId)}: nenhum candidato relay (TURN) — ` +
+          `se os aparelhos estão em redes diferentes, NAT fechado pode impedir o áudio; ` +
+          `configurar TURN no servidor é o próximo passo.`);
+    }, delay);
+  }
+}
 function iceKind(candidate) {
   const text = typeof candidate === "string" ? candidate : candidate?.candidate || "";
   const type = / typ (\w+)/.exec(text)?.[1] || "?";
@@ -233,6 +268,11 @@ function iceKind(candidate) {
   return `${type}/${proto}`;
 }
 function createPeer(peerId) {
+  // Guarda idempotente por userId (sessão): um único RTCPeerConnection
+  // por par. Chamadas repetidas (lista inicial + user-joined +
+  // ensurePeers) reaproveitam o peer existente, sem offer duplicada.
+  const existing = peers.get(peerId);
+  if (existing) return existing;
   logInfo(`WebRTC: criando peer com ${peerLabel(peerId)} ` +
     `(ICE servers: ${iceServers.length ? iceServers.map((s) => [].concat(s.urls).join(",")).join(" | ") : "nenhum"}).`);
   const pc = new RTCPeerConnection({ iceServers });
@@ -245,10 +285,12 @@ function createPeer(peerId) {
   pc.addTrack(clone, new MediaStream([clone]));
   for (const tr of pc.getTransceivers()) tr.direction = "sendrecv";
   applyRouting();
+  scheduleIceWatchdog(peerId, pc);
   pc.onicecandidate = (e) => {
     if (e.candidate) {
       const n = (iceLocalCount.get(peerId) || 0) + 1;
       iceLocalCount.set(peerId, n);
+      noteIceType(iceLocalTypes, peerId, iceKind(e.candidate));
       logInfo(`WebRTC ${peerLabel(peerId)}: candidato ICE local #${n} (${iceKind(e.candidate)}, IP mascarado).`);
       post("/api/v1/signal", { to: peerId, kind: "ice", data: e.candidate });
     } else {
@@ -309,6 +351,12 @@ function createPeer(peerId) {
 }
 
 async function sendOffer(peerId, options = {}) {
+  // Offer única por par: se já há offer em andamento para esta sessão
+  // (ensurePeers chamado duas vezes), não manda outra.
+  if (makingOffer.has(peerId) && !options.iceRestart) {
+    logInfo(`WebRTC ${peerLabel(peerId)}: offer já em andamento; duplicada ignorada.`);
+    return;
+  }
   const pc = peers.get(peerId) || createPeer(peerId);
   makingOffer.add(peerId);
   try {
@@ -392,6 +440,7 @@ async function handleSignalInner({ from, kind, data }) {
   } else if (kind === "ice") {
     const n = (iceRemoteCount.get(from) || 0) + 1;
     iceRemoteCount.set(from, n);
+    noteIceType(iceRemoteTypes, from, iceKind(data));
     logInfo(`WebRTC ${peerLabel(from)}: candidato ICE recebido #${n} (${iceKind(data)}, IP mascarado)` +
       `${pc?.remoteDescription ? "." : " — aguardando descrição remota."}`);
     // ICE pode chegar antes da offer/answer (POSTs em paralelo) ou
@@ -707,6 +756,10 @@ $("joinBtn").onclick = async () => {
   $("room").textContent = joined.room.name + (me.role === "operator" ? " — central 🎧" : "");
   users.set(me.userId, joined.user);
   for (const p of joined.peers) users.set(p.id, p);
+  logInfo(`Sessões na sala: eu [${shortId(me.userId)}]` +
+    (joined.peers.length
+      ? "; " + joined.peers.map((p) => `${p.name} [${shortId(p.id)}] (${p.role === "operator" ? "central" : "colaborador"})`).join("; ")
+      : " (sozinho)") + ".");
   speaker = joined.speaker;
 
   // cursor do join: o servidor reentrega o que aconteceu entre o join
@@ -743,6 +796,9 @@ $("joinBtn").onclick = async () => {
       logInfo(`Presença: ${peerLabel(ev.userId)} saiu da sala; peer fechado.`);
       users.delete(ev.userId);
       peers.get(ev.userId)?.close(); peers.delete(ev.userId);
+      iceLocalCount.delete(ev.userId); iceRemoteCount.delete(ev.userId);
+      iceLocalTypes.delete(ev.userId); iceRemoteTypes.delete(ev.userId);
+      pendingIce.delete(ev.userId); makingOffer.delete(ev.userId);
       peerTracks.get(ev.userId)?.stop(); peerTracks.delete(ev.userId);
       document.getElementById("audio-" + ev.userId)?.remove();
       renderUsers();
