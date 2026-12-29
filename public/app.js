@@ -1,4 +1,4 @@
-// Cliente de referência Sentinela PTT v1.7.0: voz PELO SERVIDOR.
+// Cliente de referência Sentinela PTT v1.7.1: voz PELO SERVIDOR.
 // Sem WebRTC/TURN: um WebSocket em /api/v1/audio leva e traz PCM
 // 16 kHz (16-bit, mono, frames de 20 ms). O servidor valida o floor
 // e decide quem ouve (geral ou par do privado) — o cliente só envia
@@ -15,6 +15,20 @@
 // página não monopoliza o dispositivo e outros apps conseguem usar
 // o microfone.
 const $ = (id) => document.getElementById(id);
+const themeButton = $("themeBtn");
+function applyTheme(theme) {
+  const nextTheme = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = nextTheme;
+  const dark = nextTheme === "dark";
+  themeButton.textContent = dark ? "☀️" : "🌙";
+  themeButton.title = dark ? "Mudar para tema claro" : "Mudar para tema escuro";
+  themeButton.setAttribute("aria-label", themeButton.title);
+  themeButton.setAttribute("aria-pressed", String(dark));
+  try { localStorage.setItem("sentinela-theme", nextTheme); } catch {}
+}
+applyTheme(document.documentElement.dataset.theme);
+themeButton.addEventListener("click", () =>
+  applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
 let me = null;            // { userId, name, role, token }
 let joinParams = null;    // só em memória, para reentrar se a sessão cair
 let micStream = null;     // microfone REAL: só existe transmitindo

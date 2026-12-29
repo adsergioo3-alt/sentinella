@@ -230,3 +230,108 @@ body.operator #versionFooter { margin-top: 8px; font-size: 11.5px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* Tema escuro padrão, com alternância clara persistida pelo navegador. */
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #090f1d;
+  --surface: #111a2b;
+  --surface-soft: #151f32;
+  --ink: #e7edf8;
+  --muted: #98a6bd;
+  --line: #26354d;
+  --blue: #3478f6;
+  --blue-dark: #8bb4ff;
+  --green: #29c783;
+  --amber: #f2ad44;
+  --red: #ee626b;
+  --shadow: 0 16px 42px rgba(0,0,0,.34);
+}
+html[data-theme="dark"] body {
+  background: radial-gradient(circle at 14% 0%, rgba(52,120,246,.13), transparent 30rem), var(--bg);
+}
+html[data-theme="dark"] main.appShell {
+  background: rgba(17,26,43,.96);
+  border-color: #202c40;
+  backdrop-filter: none;
+}
+html[data-theme="dark"] .livePill { background: #102b25; color: #70e2b1; }
+html[data-theme="dark"] .versionBadge { background: #1b3155; color: #a8c8ff; }
+html[data-theme="dark"] input[type="text"],
+html[data-theme="dark"] input[type="password"] {
+  background: #0d1524;
+  border-color: var(--line);
+  color: var(--ink);
+}
+html[data-theme="dark"] .roleRow label,
+html[data-theme="dark"] #users li,
+html[data-theme="dark"] #sentMessages li {
+  background: #101a2b;
+  border-color: var(--line);
+  color: var(--ink);
+}
+html[data-theme="dark"] .speakerBanner { background: #172741; color: #b5cefa; }
+html[data-theme="dark"] .speakerBanner.active { background: #322516; color: #ffd08a; }
+html[data-theme="dark"] .speakerBanner.mine { background: #351c27; color: #ffabb2; }
+html[data-theme="dark"] #users li.speaking { background: #102a22; border-color: #246548; }
+html[data-theme="dark"] #users li.private { background: #302818; border-color: #7c5a20; }
+html[data-theme="dark"] #users button { background: #302318; color: #ffd3a0; border-color: #614326; }
+html[data-theme="dark"] #users button.voiceBtn { background: #172947; color: #b8d0ff; border-color: #2c4772; }
+html[data-theme="dark"] #privateBox { background: #302818; border-color: #7c5a20; }
+html[data-theme="dark"] #voiceBox { background: #102a22; border-color: #246548; }
+html[data-theme="dark"] #cancelRecordBtn,
+html[data-theme="dark"] #sentMessages button,
+html[data-theme="dark"] #auditBtn,
+html[data-theme="dark"] #logsCloseBtn,
+html[data-theme="dark"] #auditCloseBtn {
+  background: #202c40;
+  color: var(--ink);
+}
+html[data-theme="dark"] #logsModal,
+html[data-theme="dark"] #auditModal { background: #111a2b; color: var(--ink); }
+html[data-theme="dark"] #auditList li { background: #151f32; }
+
+.headerTools { display: flex; align-items: center; gap: 7px; margin-left: auto; }
+.headerIconBtn {
+  width: 34px; height: 34px; display: grid; place-items: center; flex: 0 0 34px;
+  background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line);
+  border-radius: 11px; font-size: 16px; line-height: 1;
+}
+#logsBtn {
+  position: static; padding: 0; box-shadow: none; font-size: 20px;
+  background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line);
+}
+.operatorHistory { border-top: 1px solid var(--line); margin-top: 8px; padding-top: 8px; }
+.operatorHistory summary { cursor: pointer; color: var(--muted); font-size: 13px; font-weight: 750; }
+.operatorHistory #sentMessages { margin-top: 8px; }
+
+/* PTT always reachable, but compact so it does not cover the room. */
+body { padding-bottom: 104px; }
+.pttDock {
+  position: fixed; left: 50%; bottom: 10px; z-index: 45;
+  width: min(520px, calc(100% - 24px)); transform: translateX(-50%);
+  margin: 0; padding: 8px; border-radius: 17px;
+  background: rgba(255,255,255,.97); border-color: var(--line);
+  box-shadow: 0 8px 26px rgba(0,0,0,.28); backdrop-filter: blur(10px);
+}
+html[data-theme="dark"] .pttDock { background: rgba(17,26,43,.97); }
+#pttBtn {
+  width: 100%; height: 54px; margin: 0; border-radius: 12px;
+  flex-direction: row; gap: 9px; padding: 8px 14px;
+  box-shadow: none;
+}
+#pttBtn .pttIcon { font-size: 22px; }
+#pttLabel { max-width: none; font-size: 16px; }
+#pttSub { max-width: none; font-size: 11.5px; }
+#pttHint { display: none; }
+body.operator .pttDock { width: min(620px, calc(100% - 24px)); bottom: 10px; margin: 0; padding: 8px; }
+body.operator #pttBtn { width: 100%; height: 54px; border-radius: 12px; }
+body.operator #pttLabel { font-size: 16px; }
+body.operator #pttSub { font-size: 11.5px; }
+
+@media (max-width: 560px) {
+  .headerTools { gap: 5px; }
+  .headerIconBtn { width: 32px; height: 32px; flex-basis: 32px; }
+  .pttDock { width: calc(100% - 16px); bottom: 8px; }
+  body.operator .pttDock { width: calc(100% - 16px); bottom: 8px; }
+}

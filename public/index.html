@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Sentinela PTT — Sala Geral</title>
+  <script>try { document.documentElement.dataset.theme = localStorage.getItem("sentinela-theme") || "dark"; } catch { document.documentElement.dataset.theme = "dark"; }</script>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -14,7 +15,11 @@
         <h1>Sentinela PTT <span id="versionBadge" class="versionBadge" title="Versão do Sentinela PTT">v…</span></h1>
         <p id="room">Sala Geral</p>
       </div>
-      <span class="livePill"><span></span> Ao vivo</span>
+      <div class="headerTools">
+        <span class="livePill"><span></span> Ao vivo</span>
+        <button id="themeBtn" class="headerIconBtn" type="button" aria-label="Usar tema claro" title="Usar tema claro">☀️</button>
+        <button id="logsBtn" class="headerIconBtn" type="button" aria-label="Abrir diagnóstico" title="Diagnóstico">⋯</button>
+      </div>
     </header>
 
     <section id="joinBox">
@@ -44,8 +49,7 @@
         <button id="playVoiceBtn" hidden>▶️ Ouvir mensagens da central</button>
       </div>
       <section id="operatorBox" hidden>
-        <h2>Mensagem de voz da central</h2>
-        <p class="hint">Para um colaborador pelo nome, online ou offline — ele ouve automaticamente.</p>
+        <h2>Mensagem de voz</h2>
         <input id="voiceTo" type="text" placeholder="Nome do colaborador" maxlength="30" list="knownNames">
         <datalist id="knownNames"></datalist>
         <div class="row">
@@ -53,11 +57,13 @@
           <button id="cancelRecordBtn" hidden>Cancelar</button>
         </div>
         <p id="recordStatus" class="hint"></p>
-        <h3>Mensagens enviadas</h3>
-        <ul id="sentMessages"></ul>
-        <div class="row">
-          <button id="auditBtn" type="button">🧾 Auditoria de transmissões</button>
-        </div>
+        <details class="operatorHistory">
+          <summary>Mensagens enviadas e auditoria</summary>
+          <ul id="sentMessages"></ul>
+          <div class="row">
+            <button id="auditBtn" type="button">🧾 Auditoria de transmissões</button>
+          </div>
+        </details>
       </section>
       <section class="usersCard" aria-labelledby="usersTitle">
         <div class="sectionHead">
@@ -72,14 +78,13 @@
           <span id="pttLabel">Toque para falar</span>
           <span id="pttSub">um toque liga · outro desliga</span>
         </button>
-        <p class="hint" id="pttHint">Toque uma vez para transmitir e toque novamente para parar. A tecla espaço faz o mesmo.</p>
+        <p class="hint" id="pttHint">Toque para falar · toque novamente para parar</p>
       </section>
     </section>
     <footer id="versionFooter" class="hint">Sentinela PTT</footer>
   </main>
 
   <!-- Diagnóstico: botão sempre visível + modal de logs da sessão -->
-  <button id="logsBtn" type="button" title="Ver logs de diagnóstico desta sessão">📋 Logs</button>
   <div id="logsOverlay" hidden>
     <div id="logsModal" role="dialog" aria-modal="true" aria-labelledby="logsTitle">
       <div class="logsHead">

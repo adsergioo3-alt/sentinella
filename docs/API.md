@@ -224,7 +224,7 @@ vai na primeira mensagem (`{"type":"auth","token":"..."}`), nunca na URL.
 
 ### GET /config — configuração do cliente (sem token)
 ```json
-{ "version": "1.7.0",
+{ "version": "1.7.1",
   "audio": { "transport": "websocket", "path": "/api/v1/audio",
     "format": "pcm_s16le", "sampleRate": 16000, "channels": 1,
     "frameMs": 20, "frameBytes": 640 },
@@ -241,7 +241,7 @@ não ofereça entrada de central.
 
 ### GET /health — servidor vivo? (sem token)
 ```json
-{ "ok": true, "version": "1.7.0" }
+{ "ok": true, "version": "1.7.1" }
 ```
 
 ### GET /room — sala, quem está online e quem fala (sem token)

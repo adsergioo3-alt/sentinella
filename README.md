@@ -1,6 +1,6 @@
-# Sentinela PTT 📻 — v1.7.0
+# Sentinela PTT 📻 — v1.7.1
 
-> **v1.7.0 — layout web renovado e PTT por toque alternado:** o cliente web ganhou visual lite, botão de falar compacto e transmissão por toque: um toque liga, o seguinte desliga (com limite de 60s). A base continua a da v1.6.0 — **voz pelo servidor, sem TURN:** o áudio ao vivo não vai
+> **v1.7.1 — tema escuro e interface mais enxuta:** alternância de tema persistente, PTT compacto sempre acessível e histórico da central recolhido. A v1.7.0 renovou o layout web e adotou PTT por toque alternado: um toque liga, o seguinte desliga (com limite de 60s). A base continua a da v1.6.0 — **voz pelo servidor, sem TURN:** o áudio ao vivo não vai
 > mais direto entre os aparelhos (WebRTC mesh, que falhava entre redes
 > diferentes sem servidor TURN). Agora cada cliente abre um
 > **WebSocket no próprio servidor** (`GET /api/v1/audio`), autentica
