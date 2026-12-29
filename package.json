@@ -1,6 +1,6 @@
 {
   "name": "sentinela-ptt",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Sentinela PTT — rádio PTT para equipes de segurança: sala geral + chamada privada da central + mensagem de voz para offline, sem banco de dados, APIs para qualquer plataforma",
   "main": "src/server.js",
   "scripts": {

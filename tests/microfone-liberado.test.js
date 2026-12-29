@@ -32,16 +32,16 @@ test("mic real só é capturado depois do floor concedido", () => {
   assert.doesNotMatch(deniedBranch.slice(0, 400), /setMic\(true\)|requestMicStream/);
 });
 
-test("ao soltar, para a captura e para as tracks reais", () => {
+test("ao desligar, para a captura e para as tracks reais", () => {
   assert.match(app, /stopCapture\(\);/);
   assert.match(app, /stopMicStream\(stream, "fim da transmissão"\)/);
   assert.match(app, /stream\.getTracks\(\)\.forEach\(\(t\) => t\.stop\(\)\)/);
 });
 
-test("corrida apertar/soltar rápido invalida a captura", () => {
+test("corrida ligar/desligar rápido invalida a captura", () => {
   assert.match(app, /micCaptureSeq/);
   assert.match(app, /seq !== micCaptureSeq \|\| !transmitting/);
-  assert.match(app, /stopMicStream\(stream, "botão solto durante a captura"\)/);
+  assert.match(app, /stopMicStream\(stream, "transmissão desligada durante a captura"\)/);
 });
 
 test("gravação de mensagem captura só gravando e libera ao parar", () => {

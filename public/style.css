@@ -1,120 +1,232 @@
-* { box-sizing: border-box; font-family: system-ui, sans-serif; }
-body { margin: 0; background: #111827; color: #f9fafb; display: grid; place-items: center; min-height: 100vh; }
-main { width: min(440px, 92vw); text-align: center; padding: 24px; }
-input[type="text"], input[type="password"] { width: 100%; padding: 14px; font-size: 18px; border-radius: 12px; border: none; margin-bottom: 12px; }
-button { cursor: pointer; border: none; border-radius: 12px; }
-#joinBtn { width: 100%; padding: 14px; font-size: 18px; background: #2563eb; color: #fff; }
-.roleRow { display: flex; gap: 16px; justify-content: center; margin-bottom: 12px; font-size: 16px; }
-.roleRow label { cursor: pointer; }
-.roleRow input { width: auto; margin: 0 4px 0 0; }
-#users { list-style: none; padding: 0; text-align: left; }
-#users li { background: #1f2937; margin: 6px 0; padding: 10px; border-radius: 10px;
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-#users li.speaking { outline: 3px solid #22c55e; }
-#users li.private { outline: 3px solid #f59e0b; }
-#users .badge { font-size: 13px; color: #d1d5db; }
-#users button { background: #b45309; color: #fff; padding: 8px 12px; font-size: 14px; white-space: nowrap; }
-#privateBox { background: #451a03; border: 2px solid #f59e0b; border-radius: 12px; padding: 12px; margin: 12px 0; }
-#privateBox p { margin: 0 0 10px; font-size: 17px; font-weight: bold; }
-#endCallBtn { background: #dc2626; color: #fff; padding: 10px 16px; font-size: 15px; }
-#pttBtn { width: 220px; height: 220px; border-radius: 50%; font-size: 20px; font-weight: bold;
-  background: #374151; color: #fff; margin-top: 16px; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
-#pttBtn:disabled { opacity: .45; }
-#pttBtn.transmitting { background: #dc2626; }
-body.in-private #pttBtn { background: #92400e; }
-body.in-private #pttBtn.transmitting { background: #dc2626; }
-.hint { color: #9ca3af; font-size: 14px; }
-#voiceBox { background: #052e16; border: 2px solid #22c55e; border-radius: 12px; padding: 12px; margin: 12px 0; }
-#voiceBox p { margin: 0 0 10px; font-size: 17px; font-weight: bold; }
-#playVoiceBtn { background: #16a34a; color: #fff; padding: 14px 20px; font-size: 17px; width: 100%; }
-#operatorBox { text-align: left; background: #1f2937; border-radius: 12px; padding: 14px; margin: 12px 0; }
-#operatorBox h2, #operatorBox h3 { margin: 4px 0 8px; font-size: 17px; }
+:root {
+  color-scheme: light;
+  --bg: #edf2f7;
+  --surface: #ffffff;
+  --surface-soft: #f7f9fc;
+  --ink: #172033;
+  --muted: #687386;
+  --line: #dde5ef;
+  --blue: #2563eb;
+  --blue-dark: #1d4ed8;
+  --green: #16a34a;
+  --amber: #d97706;
+  --red: #dc2626;
+  --shadow: 0 14px 36px rgba(30, 45, 75, .12);
+}
+* { box-sizing: border-box; font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+body {
+  margin: 0; min-height: 100vh; color: var(--ink);
+  background:
+    radial-gradient(circle at 15% 0%, rgba(37, 99, 235, .16), transparent 34rem),
+    radial-gradient(circle at 90% 12%, rgba(22, 163, 74, .12), transparent 28rem),
+    var(--bg);
+  display: grid; place-items: start center; padding: 18px 12px 76px;
+}
+main.appShell {
+  width: min(520px, 100%); padding: 18px; text-align: center;
+  background: rgba(255,255,255,.9); border: 1px solid rgba(255,255,255,.9);
+  border-radius: 26px; box-shadow: var(--shadow); backdrop-filter: blur(12px);
+}
+.appHeader { display: flex; align-items: center; gap: 12px; text-align: left; margin-bottom: 16px; }
+.brandMark {
+  width: 48px; height: 48px; flex: 0 0 48px; display: grid; place-items: center;
+  border-radius: 16px; background: linear-gradient(145deg, #2563eb, #0f766e);
+  font-size: 25px; box-shadow: 0 8px 20px rgba(37,99,235,.28);
+}
+.brandText { min-width: 0; flex: 1; }
+h1 { margin: 0; font-size: clamp(22px, 6vw, 30px); line-height: 1.05; letter-spacing: -.035em; }
+#room { margin: 4px 0 0; color: var(--muted); font-size: 14px; font-weight: 650; }
+.livePill {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px;
+  border-radius: 999px; background: #ecfdf5; color: #047857;
+  font-size: 12px; font-weight: 800; white-space: nowrap;
+}
+.livePill span { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 4px rgba(34,197,94,.15); }
+.versionBadge {
+  display: inline-block; vertical-align: middle; margin-left: 2px;
+  padding: 3px 8px; border-radius: 999px; background: #dbeafe; color: var(--blue-dark);
+  font-size: 12px; font-weight: 850; letter-spacing: 0;
+}
+button { cursor: pointer; border: 0; border-radius: 13px; font: inherit; transition: transform .14s ease, box-shadow .14s ease, background .14s ease; }
+button:active { transform: translateY(1px) scale(.99); }
+button:focus-visible, input:focus-visible { outline: 3px solid rgba(37,99,235,.32); outline-offset: 2px; }
+input[type="text"], input[type="password"] {
+  width: 100%; margin-bottom: 10px; padding: 13px 14px;
+  border: 1px solid var(--line); border-radius: 14px; background: #fff;
+  color: var(--ink); font-size: 17px;
+}
+#joinBox { padding: 16px; border: 1px solid var(--line); border-radius: 20px; background: var(--surface-soft); }
+#joinBtn { width: 100%; padding: 14px; background: var(--blue); color: #fff; font-size: 17px; font-weight: 800; box-shadow: 0 9px 20px rgba(37,99,235,.24); }
+.roleRow { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 4px 0 12px; font-size: 15px; }
+.roleRow label { padding: 8px 11px; border: 1px solid var(--line); border-radius: 999px; background: #fff; cursor: pointer; font-weight: 650; }
+.roleRow input { width: auto; margin: 0 5px 0 0; accent-color: var(--blue); }
+.hint { color: var(--muted); font-size: 13.5px; line-height: 1.45; }
+.statusCard, .usersCard {
+  border: 1px solid var(--line); border-radius: 19px; background: var(--surface-soft);
+  padding: 13px 14px; margin: 0 0 12px; text-align: left;
+}
+#status { margin: 0; font-size: 15px; font-weight: 720; line-height: 1.4; }
+.speakerBanner {
+  margin: 9px 0 0; padding: 9px 11px; border-radius: 12px;
+  background: #eef6ff; color: #31527e; font-size: 14px; font-weight: 750;
+}
+.speakerBanner.active { background: #fff7ed; color: #9a3412; }
+.speakerBanner.mine { background: #fef2f2; color: #b91c1c; }
+.sectionHead { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.sectionHead h2 { margin: 0; font-size: 17px; letter-spacing: -.02em; }
+.sectionNote { color: var(--muted); font-size: 12px; font-weight: 650; }
+#users { list-style: none; padding: 0; margin: 0; display: grid; gap: 7px; }
+#users li {
+  min-height: 48px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 14px;
+  background: #fff; display: flex; align-items: center; gap: 8px; text-align: left;
+}
+#users li.speaking { border-color: #86efac; background: #f0fdf4; box-shadow: inset 4px 0 0 var(--green); }
+#users li.private { border-color: #fcd34d; background: #fffbeb; box-shadow: inset 4px 0 0 var(--amber); }
+#users .badge { margin-left: auto; color: var(--muted); font-size: 12.5px; font-weight: 750; white-space: nowrap; }
+#users button { background: #fff7ed; color: #9a3412; border: 1px solid #fed7aa; padding: 7px 10px; font-size: 13px; font-weight: 800; white-space: nowrap; }
+#users button.voiceBtn { background: #eff6ff; color: var(--blue-dark); border-color: #bfdbfe; }
+#privateBox, #voiceBox { border-radius: 18px; padding: 13px; margin: 0 0 12px; text-align: left; }
+#privateBox { background: #fffbeb; border: 1px solid #f59e0b; }
+#voiceBox { background: #f0fdf4; border: 1px solid #86efac; }
+#privateBox p, #voiceBox p { margin: 0 0 10px; font-size: 16px; font-weight: 800; line-height: 1.4; }
+#endCallBtn { background: var(--red); color: #fff; padding: 9px 13px; font-size: 14px; font-weight: 800; }
+#playVoiceBtn { width: 100%; background: var(--green); color: #fff; padding: 13px 16px; font-size: 16px; font-weight: 850; }
+#operatorBox {
+  text-align: left; background: var(--surface-soft); border: 1px solid var(--line);
+  border-radius: 19px; padding: 13px 14px; margin: 0 0 12px;
+}
+#operatorBox h2, #operatorBox h3 { margin: 2px 0 7px; font-size: 16px; }
 #operatorBox .row { display: flex; gap: 8px; }
-#recordBtn { flex: 1; background: #2563eb; color: #fff; padding: 12px; font-size: 16px; }
-#recordBtn.recording { background: #dc2626; }
-#cancelRecordBtn { background: #374151; color: #fff; padding: 12px; font-size: 15px; }
-#sentMessages { list-style: none; padding: 0; margin: 0; }
-#sentMessages li { background: #111827; margin: 6px 0; padding: 8px 10px; border-radius: 10px;
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; }
-#sentMessages button { background: #374151; color: #fff; padding: 6px 10px; font-size: 13px; white-space: nowrap; }
-#users button.voiceBtn { background: #1d4ed8; }
+#recordBtn { flex: 1; background: var(--blue); color: #fff; padding: 11px; font-size: 15px; font-weight: 800; }
+#recordBtn.recording { background: var(--red); }
+#cancelRecordBtn { background: #e5eaf2; color: var(--ink); padding: 11px; font-size: 14px; font-weight: 750; }
+#sentMessages { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+#sentMessages li {
+  background: #fff; border: 1px solid var(--line); padding: 7px 9px; border-radius: 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13.5px;
+}
+#sentMessages button { background: #eef2f7; color: var(--ink); padding: 6px 9px; font-size: 12.5px; font-weight: 750; white-space: nowrap; }
+.pttDock {
+  position: sticky; bottom: 12px; z-index: 5; margin-top: 14px; padding: 14px 12px 10px;
+  border: 1px solid var(--line); border-radius: 24px;
+  background: rgba(255,255,255,.94); box-shadow: 0 14px 34px rgba(30,45,75,.16); backdrop-filter: blur(12px);
+}
+#pttBtn {
+  width: 152px; height: 152px; margin: 0 auto; border-radius: 50%;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  padding: 18px; color: #fff; background: linear-gradient(145deg, #2563eb, #1e40af);
+  box-shadow: 0 14px 30px rgba(37,99,235,.32), inset 0 1px 0 rgba(255,255,255,.35);
+  touch-action: manipulation; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+}
+#pttBtn .pttIcon { font-size: 31px; line-height: 1; }
+#pttLabel { max-width: 118px; text-align: center; font-size: 19px; line-height: 1.12; font-weight: 900; letter-spacing: -.02em; }
+#pttSub { max-width: 118px; text-align: center; font-size: 12px; line-height: 1.25; font-weight: 700; opacity: .88; }
+#pttBtn:disabled { opacity: .45; box-shadow: none; }
+#pttBtn.pending { background: linear-gradient(145deg, #64748b, #334155); }
+#pttBtn.transmitting {
+  background: linear-gradient(145deg, #ef4444, #991b1b);
+  box-shadow: 0 0 0 8px rgba(220,38,38,.13), 0 14px 30px rgba(220,38,38,.34);
+  animation: pttPulse 1.25s ease-in-out infinite;
+}
+body.in-private #pttBtn:not(.transmitting) { background: linear-gradient(145deg, #d97706, #92400e); }
+@keyframes pttPulse {
+  0%, 100% { box-shadow: 0 0 0 5px rgba(220,38,38,.12), 0 14px 30px rgba(220,38,38,.32); }
+  50% { box-shadow: 0 0 0 13px rgba(220,38,38,.04), 0 14px 30px rgba(220,38,38,.38); }
+}
+#pttHint { margin: 10px 4px 0; }
+#versionFooter { margin-top: 14px; opacity: .78; }
 
-.versionBadge { display: inline-block; vertical-align: middle; font-size: 13px; font-weight: bold;
-  background: #1d4ed8; color: #fff; border-radius: 999px; padding: 3px 10px; }
-#versionFooter { margin-top: 20px; opacity: .75; }
+/* Central slim: mesma linguagem lite, linhas baixas e PTT em faixa. */
+body.operator { padding-top: 10px; }
+body.operator main.appShell { width: min(620px, 100%); padding: 12px; border-radius: 20px; }
+body.operator .appHeader { gap: 9px; margin-bottom: 9px; }
+body.operator .brandMark { width: 38px; height: 38px; flex-basis: 38px; border-radius: 12px; font-size: 20px; }
+body.operator h1 { font-size: 21px; }
+body.operator #room { font-size: 12.5px; margin-top: 2px; }
+body.operator .livePill { padding: 4px 7px; font-size: 11px; }
+body.operator .versionBadge { font-size: 10.5px; padding: 2px 7px; }
+body.operator .statusCard, body.operator .usersCard, body.operator #operatorBox {
+  padding: 8px 10px; margin-bottom: 8px; border-radius: 15px;
+}
+body.operator #status { font-size: 13.5px; }
+body.operator .speakerBanner { margin-top: 6px; padding: 6px 8px; font-size: 12.5px; border-radius: 9px; }
+body.operator .sectionHead { margin-bottom: 5px; }
+body.operator .sectionHead h2 { font-size: 14.5px; }
+body.operator #users { gap: 4px; }
+body.operator #users li { min-height: 34px; padding: 4px 7px; border-radius: 10px; gap: 6px; font-size: 13.5px; }
+body.operator #users .badge { font-size: 11.5px; }
+body.operator #users button { padding: 4px 8px; font-size: 12px; border-radius: 8px; }
+body.operator #operatorBox h2, body.operator #operatorBox h3 { font-size: 14px; margin: 1px 0 4px; }
+body.operator #operatorBox .hint { font-size: 12px; margin: 0 0 6px; }
+body.operator #operatorBox input[type="text"] { padding: 8px 10px; font-size: 14.5px; margin-bottom: 6px; border-radius: 10px; }
+body.operator #recordBtn { padding: 8px; font-size: 13.5px; }
+body.operator #cancelRecordBtn { padding: 8px 11px; font-size: 12.5px; }
+body.operator #recordStatus { margin: 4px 0; font-size: 12px; }
+body.operator #sentMessages { gap: 4px; }
+body.operator #sentMessages li { padding: 4px 7px; border-radius: 9px; font-size: 12.5px; }
+body.operator #sentMessages button { padding: 3px 7px; font-size: 11.5px; }
+body.operator #privateBox { padding: 8px 10px; margin-bottom: 8px; border-radius: 14px; }
+body.operator #privateBox p { margin-bottom: 6px; font-size: 14px; }
+body.operator #endCallBtn { padding: 6px 11px; font-size: 12.5px; }
+body.operator .pttDock { bottom: 8px; margin-top: 9px; padding: 9px; border-radius: 17px; }
+body.operator #pttBtn {
+  width: 100%; height: 58px; border-radius: 15px; flex-direction: row; gap: 9px; padding: 8px 14px;
+}
+body.operator #pttBtn .pttIcon { font-size: 23px; }
+body.operator #pttLabel { max-width: none; font-size: 17px; }
+body.operator #pttSub { max-width: none; font-size: 12px; }
+body.operator #pttHint { margin-top: 6px; font-size: 12px; }
+body.operator #versionFooter { margin-top: 8px; font-size: 11.5px; }
 
-/* Layout slim da central/operador: linhas baixas, botões pequenos na
-   mesma linha, espaçamento mínimo — cabem muito mais membros sem
-   rolagem. A visão do colaborador (PTT grande) não muda. */
-body.operator main { width: min(560px, 96vw); padding: 10px 12px; }
-body.operator h1 { font-size: 21px; margin: 2px 0; }
-body.operator #room { margin: 2px 0 6px; font-size: 14px; color: #d1d5db; }
-body.operator #status { margin: 4px 0; font-size: 14px; }
-body.operator h2 { font-size: 15px; margin: 8px 0 4px; text-align: left; }
-body.operator #users { margin: 0; }
-body.operator #users li { margin: 3px 0; padding: 4px 8px; border-radius: 8px; gap: 6px; font-size: 14px; }
-body.operator #users li.speaking, body.operator #users li.private { outline-width: 2px; }
-body.operator #users .badge { font-size: 12px; margin-left: auto; white-space: nowrap; }
-body.operator #users button { padding: 4px 9px; font-size: 12.5px; border-radius: 8px; }
-body.operator #operatorBox { padding: 8px 10px; margin: 6px 0; border-radius: 10px; }
-body.operator #operatorBox h2, body.operator #operatorBox h3 { font-size: 14px; margin: 2px 0 4px; }
-body.operator #operatorBox .hint { font-size: 12.5px; margin: 0 0 6px; }
-body.operator #operatorBox input[type="text"] { padding: 8px 10px; font-size: 15px; margin-bottom: 6px; border-radius: 9px; }
-body.operator #recordBtn { padding: 8px; font-size: 14px; border-radius: 9px; }
-body.operator #cancelRecordBtn { padding: 8px 12px; font-size: 13px; border-radius: 9px; }
-body.operator #recordStatus { margin: 4px 0; font-size: 12.5px; }
-body.operator #sentMessages li { margin: 3px 0; padding: 4px 8px; border-radius: 8px; font-size: 13px; }
-body.operator #sentMessages button { padding: 3px 8px; font-size: 12px; border-radius: 7px; }
-body.operator #privateBox { padding: 8px 10px; margin: 6px 0; border-radius: 10px; }
-body.operator #privateBox p { margin: 0 0 6px; font-size: 15px; }
-body.operator #endCallBtn { padding: 6px 12px; font-size: 13.5px; border-radius: 9px; }
-body.operator #pttBtn { width: 100%; height: 64px; border-radius: 14px; font-size: 17px; margin-top: 8px; }
-body.operator #pttHint { margin: 5px 0 0; font-size: 12.5px; }
-body.operator #versionFooter { margin-top: 8px; font-size: 12px; }
-body.operator .versionBadge { font-size: 11.5px; padding: 2px 8px; }
-
-/* Botão + modal de logs (diagnóstico) — discreto, sempre visível,
-   não altera o layout slim do operador nem a visão do colaborador. */
+/* Logs e auditoria: modais claros, sem competir com o rádio. */
 #logsBtn { position: fixed; right: 12px; bottom: 12px; z-index: 50;
-  background: #1f2937; color: #d1d5db; border: 1px solid #374151;
-  padding: 8px 14px; font-size: 13.5px; border-radius: 999px; opacity: .92; }
-#logsBtn:hover { opacity: 1; background: #374151; }
-#logsOverlay { position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,.65);
-  display: grid; place-items: center; padding: 12px; }
-#logsOverlay[hidden] { display: none; }
-#logsModal { width: min(760px, 96vw); max-height: 92vh; display: flex; flex-direction: column;
-  background: #0b1220; border: 1px solid #374151; border-radius: 14px; padding: 14px; text-align: left; }
+  background: #172033; color: #fff; border: 1px solid rgba(255,255,255,.18);
+  padding: 8px 13px; font-size: 13px; font-weight: 800; border-radius: 999px;
+  box-shadow: 0 10px 24px rgba(23,32,51,.24);
+}
+#logsOverlay, #auditOverlay {
+  position: fixed; inset: 0; z-index: 60; background: rgba(15,23,42,.58);
+  display: grid; place-items: center; padding: 12px;
+}
+#logsOverlay[hidden], #auditOverlay[hidden] { display: none; }
+#logsModal, #auditModal {
+  width: min(760px, 96vw); max-height: 92vh; display: flex; flex-direction: column;
+  background: #fff; color: var(--ink); border: 1px solid var(--line);
+  border-radius: 20px; padding: 15px; text-align: left; box-shadow: var(--shadow);
+}
 .logsHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.logsHead h2 { margin: 0; font-size: 18px; }
-#logsCloseBtn { background: #374151; color: #fff; width: 34px; height: 34px; font-size: 16px; border-radius: 9px; }
-.logsHint { color: #9ca3af; font-size: 12.5px; margin: 6px 0 10px; }
+.logsHead h2, #auditModal h2 { margin: 0; font-size: 18px; }
+#logsCloseBtn, #auditCloseBtn { background: #eef2f7; color: var(--ink); width: 34px; height: 34px; font-size: 16px; border-radius: 10px; }
+.logsHint { color: var(--muted); font-size: 12.5px; line-height: 1.45; margin: 6px 0 10px; }
 .logsTools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
-.logsTools button { background: #1d4ed8; color: #fff; padding: 8px 12px; font-size: 13.5px; border-radius: 9px; }
-.logsTools #logsClearBtn { background: #374151; }
-.logsAuto { color: #d1d5db; font-size: 13px; display: flex; align-items: center; gap: 5px; margin-left: auto; }
-.logsAuto input { width: auto; margin: 0; }
-#logsView { flex: 1; min-height: 240px; overflow: auto; margin: 0; padding: 10px;
-  background: #030712; border: 1px solid #1f2937; border-radius: 10px;
+.logsTools button { background: var(--blue); color: #fff; padding: 8px 12px; font-size: 13px; font-weight: 800; border-radius: 10px; }
+.logsTools #logsClearBtn { background: #e5eaf2; color: var(--ink); }
+.logsAuto { color: #475569; font-size: 13px; display: flex; align-items: center; gap: 5px; margin-left: auto; }
+.logsAuto input { width: auto; margin: 0; accent-color: var(--blue); }
+#logsView {
+  flex: 1; min-height: 240px; overflow: auto; margin: 0; padding: 11px;
+  background: #0b1220; border: 1px solid #1e293b; border-radius: 13px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12.5px; line-height: 1.55; color: #d1fae5; white-space: pre-wrap; word-break: break-word; }
+  font-size: 12.5px; line-height: 1.55; color: #d1fae5; white-space: pre-wrap; word-break: break-word;
+}
+#auditBtn { flex: 1; background: #e5eaf2; color: var(--ink); padding: 8px; font-size: 13px; font-weight: 800; border-radius: 10px; margin-top: 6px; }
+#auditList { flex: 1; overflow: auto; list-style: none; padding: 0; margin: 0; display: grid; gap: 5px; }
+#auditList li {
+  background: var(--surface-soft); border: 1px solid var(--line); padding: 7px 9px; border-radius: 11px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px;
+}
+#auditList button { background: var(--blue); color: #fff; padding: 5px 9px; font-size: 12px; font-weight: 800; border-radius: 8px; white-space: nowrap; }
+
 @media (max-width: 560px) {
-  #logsModal { padding: 10px; max-height: 94vh; }
+  body { padding: 10px 8px 70px; }
+  main.appShell { padding: 14px 12px; border-radius: 22px; }
+  .brandMark { width: 42px; height: 42px; flex-basis: 42px; border-radius: 14px; font-size: 22px; }
+  .livePill { display: none; }
+  #pttBtn { width: 144px; height: 144px; }
+  #logsModal, #auditModal { padding: 11px; max-height: 94vh; }
   #logsView { font-size: 11.5px; min-height: 200px; }
   .logsAuto { margin-left: 0; }
 }
-
-/* Auditoria de transmissões (só central): botão discreto no painel
-   do operador + modal no mesmo padrão do modal de logs. */
-#auditBtn { flex: 1; background: #374151; color: #fff; padding: 8px; font-size: 13.5px; border-radius: 9px; margin-top: 6px; }
-#auditOverlay { position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,.65);
-  display: grid; place-items: center; padding: 12px; }
-#auditOverlay[hidden] { display: none; }
-#auditModal { width: min(760px, 96vw); max-height: 92vh; display: flex; flex-direction: column;
-  background: #0b1220; border: 1px solid #374151; border-radius: 14px; padding: 14px; text-align: left; }
-#auditModal h2 { margin: 0; font-size: 18px; }
-#auditCloseBtn { background: #374151; color: #fff; width: 34px; height: 34px; font-size: 16px; border-radius: 9px; }
-#auditList { flex: 1; overflow: auto; list-style: none; padding: 0; margin: 0; }
-#auditList li { background: #111827; margin: 3px 0; padding: 6px 10px; border-radius: 8px;
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13.5px; }
-#auditList button { background: #1d4ed8; color: #fff; padding: 5px 10px; font-size: 12.5px;
-  border-radius: 7px; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+}

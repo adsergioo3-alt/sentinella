@@ -1,4 +1,4 @@
-// Cliente de referência Sentinela PTT v1.6.0: voz PELO SERVIDOR.
+// Cliente de referência Sentinela PTT v1.7.0: voz PELO SERVIDOR.
 // Sem WebRTC/TURN: um WebSocket em /api/v1/audio leva e traz PCM
 // 16 kHz (16-bit, mono, frames de 20 ms). O servidor valida o floor
 // e decide quem ouve (geral ou par do privado) — o cliente só envia
@@ -7,11 +7,11 @@
 // Chamada privada central -> colaborador:
 // - o colaborador NÃO interage para ouvir: bipe curto + voz abre
 //   automaticamente, microfone mudo por padrão;
-// - o botão PTT grande serve só para responder enquanto pressionado;
+// - o botão PTT compacto alterna a resposta a cada toque;
 // - o isolamento é do servidor: em privado, o geral não chega.
 //
 // Microfone NÃO fica capturado fora da transmissão: ele só é aberto
-// com o floor concedido e parado (track.stop()) ao soltar — assim a
+// com o floor concedido e parado (track.stop()) ao desligar — assim a
 // página não monopoliza o dispositivo e outros apps conseguem usar
 // o microfone.
 const $ = (id) => document.getElementById(id);
@@ -133,7 +133,26 @@ async function get(path) {
 
 const STATUS_LABEL = { online: "🟢 livre", speaking: "🎙️ falando", private: "🔒 em privado" };
 
+function updateSpeakerBanner() {
+  const banner = $("speakerBanner");
+  if (!banner || !me) return;
+  const activeId = privateCall ? privateSpeaker : speaker;
+  banner.classList.toggle("active", Boolean(activeId));
+  banner.classList.toggle("mine", activeId === me.userId);
+  if (!activeId) {
+    banner.textContent = privateCall
+      ? "🎧 Privado livre — toque no botão para responder."
+      : "🎧 Canal livre — ninguém transmitindo.";
+  } else if (activeId === me.userId) {
+    banner.textContent = "🔴 Você está transmitindo — toque no botão para parar.";
+  } else {
+    const name = users.get(activeId)?.name || "Alguém";
+    banner.textContent = `🔊 ${name} está falando${privateCall ? " no privado" : ""}.`;
+  }
+}
+
 function renderUsers() {
+  updateSpeakerBanner();
   const ul = $("users");
   ul.innerHTML = "";
   for (const u of users.values()) {
@@ -223,6 +242,10 @@ function connectAudio() {
     const wasReady = audioReady;
     audioReady = false;
     if (!me) return;
+    if (pttOn || transmitting) {
+      logWarn("PTT: conexão de áudio caiu; encerrando transmissão e liberando o microfone.");
+      stopTalk("conexão de áudio caiu");
+    }
     if (audioAuthFailed) {
       // Sessão expirou/servidor reiniciou: reentra na sala com os
       // mesmos dados (em memória) e reconecta SSE + áudio.
@@ -340,7 +363,7 @@ function playPcmFrame(buffer) {
 
 // ----- transmissão: captura só com o floor, PCM 16 kHz / 20 ms -----
 let transmitting = false;
-let micCaptureSeq = 0; // invalida captura que resolve após soltar
+let micCaptureSeq = 0; // invalida captura que resolve após desligar
 let capture = null;    // { source, node, mute } nós de captura ativos
 let txFrames = 0, txBytes = 0, txDropped = 0;
 
@@ -481,11 +504,22 @@ function stopMicStream(stream, reason) {
   logInfo(`Microfone liberado (${reason}).`);
 }
 
-function updatePttUi(on) {
-  $("pttBtn").classList.toggle("transmitting", on);
-  $("pttBtn").textContent = on
-    ? "🔴 TRANSMITINDO…"
-    : privateCall ? "🎙️ SEGURE PARA RESPONDER" : "🎙️ SEGURE PARA FALAR";
+function updatePttUi(on, pending = false) {
+  const btn = $("pttBtn");
+  btn.classList.toggle("transmitting", on);
+  btn.classList.toggle("pending", pending);
+  btn.setAttribute("aria-pressed", on ? "true" : "false");
+  btn.setAttribute("aria-label", on
+    ? "Transmitindo. Toque para parar de transmitir"
+    : "Toque para falar");
+  $("pttLabel").textContent = pending
+    ? "Conectando…"
+    : on ? "Transmitindo" : privateCall ? "Toque para responder" : "Toque para falar";
+  $("pttSub").textContent = pending
+    ? "pedindo o canal"
+    : on ? "toque para parar" : "um toque liga · outro desliga";
+  document.body.classList.toggle("transmitting", on);
+  updateSpeakerBanner();
 }
 
 async function setMic(on) {
@@ -496,10 +530,10 @@ async function setMic(on) {
     updatePttUi(true);
     const seq = ++micCaptureSeq;
     const stream = await requestMicStream("transmissão PTT");
-    // Soltou o botão (ou perdeu o floor) enquanto capturava: para a
-    // track recém-capturada e não transmite nada.
+    // Desligou no toque seguinte (ou perdeu o floor) enquanto
+    // capturava: para a track recém-capturada e não transmite nada.
     if (seq !== micCaptureSeq || !transmitting) {
-      stopMicStream(stream, "botão solto durante a captura");
+      stopMicStream(stream, "transmissão desligada durante a captura");
       return false;
     }
     if (!stream) {
@@ -513,7 +547,7 @@ async function setMic(on) {
     await startCapture(stream); // frames PCM vão pelo WebSocket
     if (seq !== micCaptureSeq || !transmitting) {
       stopCapture();
-      if (micStream === stream) { micStream = null; stopMicStream(stream, "botão solto"); }
+      if (micStream === stream) { micStream = null; stopMicStream(stream, "transmissão desligada"); }
       return false;
     }
     logInfo("🎙️ Microfone aberto (transmitindo pelo servidor).");
@@ -558,17 +592,17 @@ function showPrivate(call, incoming) {
     `${call.operator.name} (central) ↔ ${call.target.name}. Canal geral cortado pelo servidor.`);
   privateCall = call;
   privateSpeaker = call.speaker || null;
-  setMic(false); // microfone mudo por padrão, sempre
+  resetPttToggle("chamada privada iniciada"); // mic mudo por padrão
   document.body.classList.add("in-private");
   $("privateBox").hidden = false;
   if (me.role === "operator") {
-    $("privateText").textContent = `🔒 Chamada privada com ${call.target.name}. Segure o botão para falar.`;
+    $("privateText").textContent = `🔒 Chamada privada com ${call.target.name}. Toque no botão para falar e toque de novo para parar.`;
     $("status").textContent = "Canal geral cortado enquanto durar o privado.";
   } else {
     $("privateText").textContent = `🔔 ${call.operator.name} (central) chamando — chamada privada. Você já está ouvindo.`;
-    $("status").textContent = "Não precisa tocar em nada para ouvir. Segure o botão só se for responder.";
+    $("status").textContent = "Não precisa tocar em nada para ouvir. Toque no botão só se for responder.";
   }
-  $("pttHint").textContent = "Segure para responder no privado. Solte para ouvir.";
+  $("pttHint").textContent = "Um toque responde no privado; o toque seguinte para de transmitir.";
   updatePttUi(false);
   if (incoming) beep();
   renderUsers();
@@ -578,13 +612,13 @@ function hidePrivate(reason) {
   logInfo(`Chamada privada encerrada (${reason || "normal"}). Voltou ao canal geral.`);
   privateCall = null;
   privateSpeaker = null;
-  setMic(false);
+  resetPttToggle("chamada privada encerrada");
   document.body.classList.remove("in-private");
   $("privateBox").hidden = true;
   $("status").textContent = reason === "timeout"
     ? "Chamada privada encerrada por inatividade. Você voltou ao canal geral. 🎧"
     : "Chamada privada encerrada. Você voltou ao canal geral. 🎧";
-  $("pttHint").textContent = "Segure o botão (ou a tecla espaço) para transmitir. Solte para ouvir.";
+  $("pttHint").textContent = "Toque uma vez para transmitir e toque novamente para parar. A tecla espaço faz o mesmo.";
   updatePttUi(false);
   beep([660]);
   renderUsers();
@@ -921,7 +955,8 @@ function connectEvents() {
     if (ev.type === "floor") {
       speaker = ev.speaker;
       logInfo(speaker ? `Floor geral: ${userLabel(speaker)} está falando.` : "Floor geral livre.");
-      if (!privateCall && speaker !== me.userId) setMic(false);
+      if (!privateCall && speaker !== me.userId && (pttOn || transmitting))
+        resetPttToggle("floor geral perdido ou liberado");
       renderUsers();
     }
     if (ev.type === "private-call-incoming") {
@@ -932,12 +967,14 @@ function connectEvents() {
     if (ev.type === "private-call-started" && !privateCall) showPrivate(ev.call, false);
     if (ev.type === "private-call-delivered") {
       logInfo(`Chamada privada entregue para ${ev.call.target.name}.`);
-      $("status").textContent = `✅ ${ev.call.target.name} recebeu a chamada. Segure o botão para falar.`;
+      $("status").textContent = `✅ ${ev.call.target.name} recebeu a chamada. Toque no botão para falar.`;
     }
     if (ev.type === "private-floor") {
       privateSpeaker = ev.speaker;
       logInfo(privateSpeaker ? `Floor privado: ${userLabel(privateSpeaker)} está falando.` : "Floor privado livre.");
-      if (privateSpeaker !== me.userId) setMic(false);
+      if (privateSpeaker !== me.userId && (pttOn || transmitting))
+        resetPttToggle("floor privado perdido ou liberado");
+      renderUsers();
     }
     if (ev.type === "private-call-ended" && privateCall?.id === ev.call.id)
       hidePrivate(ev.reason);
@@ -964,6 +1001,7 @@ function setupSession(joined) {
   speaker = joined.speaker;
   privateCall = null;
   privateSpeaker = null;
+  resetPttToggle("nova sessão");
   document.body.classList.remove("in-private");
   $("privateBox").hidden = true;
   logInfo(`Sessões na sala: eu [${shortId(me.userId)}]` +
@@ -1025,83 +1063,168 @@ $("joinBtn").onclick = async () => {
   setupSession(joined);
 };
 
-// ----- PTT (geral ou resposta no privado: mesmo botão) -----
-let pttHeld = false; // botão fisicamente segurado agora
-async function startTalk() {
-  if (!me) return;
-  if (privateCall ? privateSpeaker === me.userId : speaker === me.userId) return;
+// ----- PTT por toque alternado (geral ou privado: mesmo botão) -----
+// Um toque pede o floor e liga a transmissão; o toque seguinte para
+// de enviar, libera o microfone e devolve o floor. Não é mais
+// segurar apertado. O estado desejado (pttOn) é separado do estado
+// físico (transmitting) para cancelar pedidos assíncronos com
+// segurança: desligar enquanto o servidor responde ou enquanto o
+// microfone abre nunca deixa áudio/mic presos.
+const PTT_MAX_MS = 60_000;
+let pttOn = false;
+let pttSeq = 0;
+let pttMaxTimer = null;
+
+function clearPttMaxTimer() {
+  if (pttMaxTimer) clearTimeout(pttMaxTimer);
+  pttMaxTimer = null;
+}
+
+function armPttMaxTimer(seq) {
+  clearPttMaxTimer();
+  pttMaxTimer = setTimeout(() => {
+    if (!pttOn || seq !== pttSeq) return;
+    logWarn("PTT: limite de 60s de transmissão contínua atingido; desligando automaticamente.");
+    $("status").textContent = "⏱️ Transmissão encerrada no limite de 60 segundos. Toque para falar de novo.";
+    beep([520]);
+    stopTalk("limite de 60s");
+  }, PTT_MAX_MS);
+}
+
+// Desliga só o estado local (mic/UI/timer), sem chamar o servidor.
+// Usado quando o floor já foi perdido/tomado ou a sessão trocou.
+function resetPttToggle(reason) {
+  const wasOn = pttOn || transmitting;
+  pttOn = false;
+  pttSeq++;
+  clearPttMaxTimer();
+  setMic(false);
+  if (wasOn && reason) logInfo(`PTT: transmissão desligada localmente (${reason}); microfone liberado.`);
+}
+
+async function startTalk(source = "toque") {
+  if (!me || pttOn) return;
+  if (privateCall ? privateSpeaker === me.userId : speaker === me.userId) {
+    pttOn = true;
+    updatePttUi(true);
+    return;
+  }
+  pttOn = true;
+  const seq = ++pttSeq;
+  updatePttUi(false, true);
   // Microfone real só é capturado DEPOIS do floor concedido: floor
   // negado não captura nada e não monopoliza o dispositivo.
-  logInfo(`PTT: pedindo floor (${privateCall ? "privado" : "geral"})…`);
-  const r = await post("/api/v1/ptt/start");
-  if (r.granted) {
-    logInfo(`PTT: floor concedido (${r.scope || (privateCall ? "private" : "general")}).`);
-    if (!audioReady)
-      logWarn("PTT: canal de áudio ainda não pronto; a voz pode não sair até reconectar.");
-    if (r.scope === "private") privateSpeaker = me.userId; else speaker = me.userId;
-    // Soltou o botão antes de o servidor conceder: não transmite
-    // nem captura o microfone.
-    if (!pttHeld) return stopTalk();
-    renderUsers();
-    await setMic(true); // captura o mic e envia PCM pelo WebSocket
-    // Soltou durante a captura: setMic já liberou; devolve o floor.
-    if (!pttHeld) return stopTalk();
-  } else {
-    logWarn("PTT: floor negado (canal ocupado).");
+  logInfo(`PTT: toque para falar (${source}); pedindo floor (${privateCall ? "privado" : "geral"})…`);
+  let r;
+  try {
+    r = await post("/api/v1/ptt/start");
+  } catch (err) {
+    if (seq === pttSeq) {
+      pttOn = false;
+      updatePttUi(false);
+      $("status").textContent = "⚠️ Não consegui pedir o canal. Verifique a conexão e toque de novo.";
+    }
+    logWarn(`PTT: pedido de floor falhou (${err.message}); microfone não capturado.`);
+    return;
+  }
+  // Toque seguinte enquanto o servidor respondia: cancela tudo e
+  // devolve o floor se ele chegou a ser concedido.
+  if (!pttOn || seq !== pttSeq) {
+    if (r.granted) await post("/api/v1/ptt/stop").catch(() => {});
+    return;
+  }
+  if (!r.granted) {
+    pttOn = false;
+    updatePttUi(false);
+    logWarn("PTT: floor negado (canal ocupado); microfone não capturado.");
     $("status").textContent = privateCall
       ? "A central está falando — aguarde para responder."
       : "Canal ocupado — aguarde sua vez.";
+    return;
   }
+  logInfo(`PTT: floor concedido (${r.scope || (privateCall ? "private" : "general")}).`);
+  if (!audioReady)
+    logWarn("PTT: canal de áudio ainda não pronto; a voz pode não sair até reconectar.");
+  if (r.scope === "private") privateSpeaker = me.userId; else speaker = me.userId;
+  renderUsers();
+  const micOk = await setMic(true); // captura o mic e envia PCM pelo WebSocket
+  if (!pttOn || seq !== pttSeq) {
+    // Desligou durante a captura: setMic já liberou; devolve o floor.
+    await post("/api/v1/ptt/stop").catch(() => {});
+    if (r.scope === "private") privateSpeaker = null; else speaker = null;
+    renderUsers();
+    return;
+  }
+  if (!micOk) {
+    // Sem microfone não há transmissão: devolve o floor na hora.
+    pttOn = false;
+    clearPttMaxTimer();
+    if (r.scope === "private") privateSpeaker = null; else speaker = null;
+    await post("/api/v1/ptt/stop").catch(() => {});
+    updatePttUi(false);
+    renderUsers();
+    return;
+  }
+  armPttMaxTimer(seq);
+  logInfo("PTT: transmissão ligada por toque; toque novamente para parar.");
 }
 
-async function stopTalk() {
-  if (!me) return;
+async function stopTalk(reason = "toque seguinte") {
+  if (!me) { resetPttToggle(reason); return; }
+  const wasOn = pttOn || transmitting;
   const talking = privateCall ? privateSpeaker === me.userId : speaker === me.userId;
-  if (!talking) { await setMic(false); return; }
+  pttOn = false;
+  pttSeq++;
+  clearPttMaxTimer();
   await setMic(false); // para a captura e libera o microfone
-  if (privateCall) privateSpeaker = null; else speaker = null;
-  logInfo("PTT: soltou o botão, liberando o floor.");
-  await post("/api/v1/ptt/stop");
+  if (privateCall && privateSpeaker === me.userId) privateSpeaker = null;
+  else if (speaker === me.userId) speaker = null;
+  updatePttUi(false);
+  renderUsers();
+  if (!wasOn && !talking) return;
+  logInfo(`PTT: transmissão desligada (${reason}); liberando o floor.`);
+  await post("/api/v1/ptt/stop").catch((err) =>
+    logWarn(`PTT: liberar floor falhou (${err.message}); microfone já liberado.`));
   renderUsers();
 }
 
+function toggleTalk(source = "toque") {
+  if (!me || $("pttBtn").disabled) return;
+  if (pttOn || transmitting ||
+      (privateCall ? privateSpeaker === me.userId : speaker === me.userId)) {
+    logInfo(`PTT: toque para parar (${source}).`);
+    stopTalk(source === "espaço" ? "tecla espaço" : "toque seguinte");
+  } else {
+    startTalk(source);
+  }
+}
+
 const btn = $("pttBtn");
-btn.addEventListener("pointerdown", (e) => {
-  e.preventDefault();
-  // Captura o ponteiro: segurar no celular não vira rolagem nem
-  // pointercancel no meio da fala (com touch-action:none no CSS).
-  try { btn.setPointerCapture(e.pointerId); } catch {}
-  pttHeld = true;
-  startTalk();
-});
-const releaseBtn = () => { pttHeld = false; stopTalk(); };
-btn.addEventListener("pointerup", releaseBtn);
-btn.addEventListener("pointercancel", releaseBtn);
+btn.addEventListener("click", () => toggleTalk("toque"));
 btn.addEventListener("contextmenu", (e) => e.preventDefault());
 addEventListener("keydown", (e) => {
-  if (e.code === "Space" && !e.repeat && me &&
-      $("logsOverlay").hidden && $("auditOverlay").hidden) {
-    e.preventDefault(); pttHeld = true; startTalk();
-  }
+  if (e.code !== "Space" || e.repeat || !me) return;
+  if (!$("logsOverlay").hidden || !$("auditOverlay").hidden) return;
+  const t = e.target;
+  if (t?.closest?.("input, textarea, select, [contenteditable='true']")) return;
+  e.preventDefault();
+  toggleTalk("espaço");
 });
-addEventListener("keyup", (e) => { if (e.code === "Space") releaseBtn(); });
 
 // Página oculta ou fechando: libera o microfone imediatamente (e
 // devolve o floor), para nunca prender o dispositivo em segundo
 // plano. Vale para transmissão e para gravação de mensagem.
 addEventListener("pagehide", () => {
-  pttHeld = false;
-  setMic(false);
+  resetPttToggle("página fechando");
   if (recorder?.state === "recording") { recordCancelled = true; recorder.stop(); }
   stopMicStream(recordStream, "página fechando");
   recordStream = null;
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "hidden") return;
-  if (transmitting || micStream) {
-    logInfo("Página oculta: liberando microfone e floor.");
-    pttHeld = false;
-    stopTalk();
+  if (pttOn || transmitting || micStream) {
+    logInfo("Página oculta: desligando transmissão, liberando microfone e floor.");
+    stopTalk("página oculta");
   }
   if (recorder?.state === "recording") {
     logInfo("Página oculta: cancelando gravação e liberando microfone.");

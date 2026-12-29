@@ -1,6 +1,6 @@
-# Sentinela PTT 📻 — v1.6.0
+# Sentinela PTT 📻 — v1.7.0
 
-> **v1.6.0 — voz pelo servidor, sem TURN:** o áudio ao vivo não vai
+> **v1.7.0 — layout web renovado e PTT por toque alternado:** o cliente web ganhou visual lite, botão de falar compacto e transmissão por toque: um toque liga, o seguinte desliga (com limite de 60s). A base continua a da v1.6.0 — **voz pelo servidor, sem TURN:** o áudio ao vivo não vai
 > mais direto entre os aparelhos (WebRTC mesh, que falhava entre redes
 > diferentes sem servidor TURN). Agora cada cliente abre um
 > **WebSocket no próprio servidor** (`GET /api/v1/audio`), autentica
@@ -37,7 +37,7 @@ Dois papéis:
 - **Colaborador** entra só com o nome (+ PIN da sala, se configurado) e
   ouve o canal geral. Quando a central chama no privado, ele ouve
   **automaticamente, sem tocar em nada** (bipe + voz), com o microfone
-  mudo — o botão grande serve só para responder enquanto pressionado.
+  mudo — o botão compacto serve só para responder: um toque liga a transmissão e o toque seguinte desliga.
   Pensado para quem está de moto/dirigindo.
 - **Central (operador)** entra com senha própria, vê quem está online e
   o status de cada um (livre / falando / em privado), chama um

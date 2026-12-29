@@ -7,9 +7,15 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <main>
-    <h1>📻 Sentinela PTT <span id="versionBadge" class="versionBadge" title="Versão do Sentinela PTT">v…</span></h1>
-    <p id="room">Sala Geral</p>
+  <main class="appShell">
+    <header class="appHeader">
+      <div class="brandMark" aria-hidden="true">📻</div>
+      <div class="brandText">
+        <h1>Sentinela PTT <span id="versionBadge" class="versionBadge" title="Versão do Sentinela PTT">v…</span></h1>
+        <p id="room">Sala Geral</p>
+      </div>
+      <span class="livePill"><span></span> Ao vivo</span>
+    </header>
 
     <section id="joinBox">
       <input id="name" type="text" placeholder="Seu nome" maxlength="30">
@@ -25,7 +31,10 @@
     </section>
 
     <section id="radioBox" hidden>
-      <p id="status">Conectando…</p>
+      <div class="statusCard">
+        <p id="status">Conectando…</p>
+        <p id="speakerBanner" class="speakerBanner" aria-live="polite">🎧 Canal livre — ninguém transmitindo.</p>
+      </div>
       <div id="privateBox" hidden>
         <p id="privateText"></p>
         <button id="endCallBtn">Encerrar chamada privada</button>
@@ -50,10 +59,21 @@
           <button id="auditBtn" type="button">🧾 Auditoria de transmissões</button>
         </div>
       </section>
-      <h2>Na sala</h2>
-      <ul id="users"></ul>
-      <button id="pttBtn" disabled>🎙️ SEGURE PARA FALAR</button>
-      <p class="hint" id="pttHint">Segure o botão (ou a tecla espaço) para transmitir. Solte para ouvir.</p>
+      <section class="usersCard" aria-labelledby="usersTitle">
+        <div class="sectionHead">
+          <h2 id="usersTitle">Na sala</h2>
+          <span class="sectionNote">presença em tempo real</span>
+        </div>
+        <ul id="users"></ul>
+      </section>
+      <section class="pttDock" aria-label="Controle de transmissão">
+        <button id="pttBtn" type="button" disabled aria-pressed="false">
+          <span class="pttIcon" aria-hidden="true">🎙️</span>
+          <span id="pttLabel">Toque para falar</span>
+          <span id="pttSub">um toque liga · outro desliga</span>
+        </button>
+        <p class="hint" id="pttHint">Toque uma vez para transmitir e toque novamente para parar. A tecla espaço faz o mesmo.</p>
+      </section>
     </section>
     <footer id="versionFooter" class="hint">Sentinela PTT</footer>
   </main>

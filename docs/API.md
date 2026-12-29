@@ -157,7 +157,7 @@ Contrato fixo — clientes Android/C#/web são feitos contra ele:
   escopo atual (geral, ou privado com o par), decidido pelo servidor a
   partir do estado de floor/chamada. Sem floor = descartado (e contado
   em log do servidor). Peça o floor antes (`POST /ptt/start`) e só
-  capture/envie com `granted: true`; ao soltar, pare de enviar e chame
+  capture/envie com `granted: true`; ao desligar a transmissão, pare de enviar e chame
   `POST /ptt/stop`.
 - **Recepção:** o servidor envia, nesta ordem, uma mensagem de texto
   `{ "type": "tx-start", "from": "<nome>", "fromId": "<id>",
@@ -224,7 +224,7 @@ vai na primeira mensagem (`{"type":"auth","token":"..."}`), nunca na URL.
 
 ### GET /config — configuração do cliente (sem token)
 ```json
-{ "version": "1.6.0",
+{ "version": "1.7.0",
   "audio": { "transport": "websocket", "path": "/api/v1/audio",
     "format": "pcm_s16le", "sampleRate": 16000, "channels": 1,
     "frameMs": 20, "frameBytes": 640 },
@@ -241,7 +241,7 @@ não ofereça entrada de central.
 
 ### GET /health — servidor vivo? (sem token)
 ```json
-{ "ok": true, "version": "1.6.0" }
+{ "ok": true, "version": "1.7.0" }
 ```
 
 ### GET /room — sala, quem está online e quem fala (sem token)
@@ -298,14 +298,14 @@ Para plataformas sem SSE: a chamada espera até 20s por eventos novos.
 Resposta: `{ "events": [...], "cursor": 15 }` — use o novo `cursor` na
 próxima chamada, em loop. Cada poll também conta como heartbeat.
 
-### POST /ptt/start — apertar para falar
+### POST /ptt/start — ligar a transmissão (toque para falar)
 No canal geral: `{ "granted": true, "scope": "general", "speaker": "SEU_ID" }`
 se livre, ou `granted: false` se ocupado.
 Em chamada privada, responde dentro do privado:
 `{ "granted": true, "scope": "private", "callId": "...", "speaker": "SEU_ID" }`.
 Só ligue o microfone se `granted` for `true`.
 
-### POST /ptt/stop — soltar o botão (geral ou privado, conforme o contexto)
+### POST /ptt/stop — desligar a transmissão (geral ou privado, conforme o contexto)
 
 ### POST /calls/private — central inicia chamada privada (somente operador)
 Requisição: `{ "targetId": "ID_DO_COLABORADOR" }`
