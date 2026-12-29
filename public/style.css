@@ -72,3 +72,33 @@ body.operator #pttBtn { width: 100%; height: 64px; border-radius: 14px; font-siz
 body.operator #pttHint { margin: 5px 0 0; font-size: 12.5px; }
 body.operator #versionFooter { margin-top: 8px; font-size: 12px; }
 body.operator .versionBadge { font-size: 11.5px; padding: 2px 8px; }
+
+/* Botão + modal de logs (diagnóstico) — discreto, sempre visível,
+   não altera o layout slim do operador nem a visão do colaborador. */
+#logsBtn { position: fixed; right: 12px; bottom: 12px; z-index: 50;
+  background: #1f2937; color: #d1d5db; border: 1px solid #374151;
+  padding: 8px 14px; font-size: 13.5px; border-radius: 999px; opacity: .92; }
+#logsBtn:hover { opacity: 1; background: #374151; }
+#logsOverlay { position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,.65);
+  display: grid; place-items: center; padding: 12px; }
+#logsOverlay[hidden] { display: none; }
+#logsModal { width: min(760px, 96vw); max-height: 92vh; display: flex; flex-direction: column;
+  background: #0b1220; border: 1px solid #374151; border-radius: 14px; padding: 14px; text-align: left; }
+.logsHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.logsHead h2 { margin: 0; font-size: 18px; }
+#logsCloseBtn { background: #374151; color: #fff; width: 34px; height: 34px; font-size: 16px; border-radius: 9px; }
+.logsHint { color: #9ca3af; font-size: 12.5px; margin: 6px 0 10px; }
+.logsTools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.logsTools button { background: #1d4ed8; color: #fff; padding: 8px 12px; font-size: 13.5px; border-radius: 9px; }
+.logsTools #logsClearBtn { background: #374151; }
+.logsAuto { color: #d1d5db; font-size: 13px; display: flex; align-items: center; gap: 5px; margin-left: auto; }
+.logsAuto input { width: auto; margin: 0; }
+#logsView { flex: 1; min-height: 240px; overflow: auto; margin: 0; padding: 10px;
+  background: #030712; border: 1px solid #1f2937; border-radius: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px; line-height: 1.55; color: #d1fae5; white-space: pre-wrap; word-break: break-word; }
+@media (max-width: 560px) {
+  #logsModal { padding: 10px; max-height: 94vh; }
+  #logsView { font-size: 11.5px; min-height: 200px; }
+  .logsAuto { margin-left: 0; }
+}

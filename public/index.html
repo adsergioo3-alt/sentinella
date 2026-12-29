@@ -55,6 +55,26 @@
     <footer id="versionFooter" class="hint">Sentinela PTT</footer>
   </main>
   <div id="audios"></div>
+
+  <!-- Diagnóstico: botão sempre visível + modal de logs da sessão -->
+  <button id="logsBtn" type="button" title="Ver logs de diagnóstico desta sessão">📋 Logs</button>
+  <div id="logsOverlay" hidden>
+    <div id="logsModal" role="dialog" aria-modal="true" aria-labelledby="logsTitle">
+      <div class="logsHead">
+        <h2 id="logsTitle">📋 Logs da sessão</h2>
+        <button id="logsCloseBtn" type="button" title="Fechar (Esc)" aria-label="Fechar logs">✕</button>
+      </div>
+      <p class="logsHint">Diagnóstico local desta página (últimas 300 entradas).
+        Sem PIN, senha ou token. Copie e envie para análise se algo falhar.</p>
+      <div class="logsTools">
+        <button id="logsCopyBtn" type="button">📋 Copiar</button>
+        <button id="logsDownloadBtn" type="button">⬇️ Baixar .txt</button>
+        <button id="logsClearBtn" type="button">🗑️ Limpar</button>
+        <label class="logsAuto"><input id="logsAutoScroll" type="checkbox" checked> Rolagem automática</label>
+      </div>
+      <pre id="logsView" tabindex="0"></pre>
+    </div>
+  </div>
   <script src="app.js"></script>
 </body>
 </html>

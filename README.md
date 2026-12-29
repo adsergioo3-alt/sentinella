@@ -1,10 +1,26 @@
-# Sentinela PTT 📻 — v1.4.0
+# Sentinela PTT 📻 — v1.5.0
+
+> **v1.5.0:** modal de **logs de diagnóstico** no cliente web — botão
+> discreto "📋 Logs" sempre visível (canto inferior direito) abre um
+> modal com as últimas 300 entradas da sessão (horário, nível
+> info/aviso/erro): entrada na sala, SSE, presença, floor, chamada
+> privada, mensagens de voz e WebRTC por par (peer, estados de
+> conexão/ICE/sinalização, offer/answer, candidatos ICE por tipo com IP
+> mascarado, track remota, microfone, erros de API/autoplay). Botões
+> Copiar, Baixar .txt e Limpar, com rolagem automática opcional.
+> **Nunca registra PIN, senha da central, token ou conteúdo de
+> mensagens.** Se o áudio falhar, abra os logs, copie e envie para
+> análise. Layout slim do operador e visão do colaborador intactos.
 
 
-> **v1.4.0:** layout slim da central/operador no cliente web — membros em
-> linhas baixas com botões pequenos (Privado/Msg) na mesma linha,
-> espaçamento mínimo e PTT largo e baixo. A visão do colaborador
-> (botão PTT grande) não muda.
+> **v1.4.1:** correção do áudio ao vivo no cliente web — ninguém ouvia
+> ninguém (presença/floor OK) porque o sender era esvaziado antes da
+> offer/answer e a m-line nascia sem envio. Agora cada peer tem um clone
+> próprio da track do microfone, sempre presente e mudo fora do floor
+> (no privado, só o clone do par abre). Layout slim da v1.4.0 mantido.
+> Se mesmo assim o áudio não fechar entre redes diferentes (ex.: 4G de
+> operadora com NAT fechado), configure TURN no servidor
+> (`TURN_URL`/`TURN_USERNAME`/`TURN_CREDENTIAL`) — hoje só há STUN.
 Rádio PTT **API-first** para equipes de segurança: uma sala fixa
 (Sala Geral), sem banco de dados (sala, usuários, registro de chamadas e
 metadados das mensagens em `data/state.json`; áudio das mensagens em
