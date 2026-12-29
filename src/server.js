@@ -18,14 +18,20 @@
 //   pendente. Só a central envia; só o destinatário baixa/ ouve.
 // - Eventos em tempo real: SSE (/api/v1/events) ou long-polling
 //   (/api/v1/events/poll) para plataformas sem suporte a SSE
-// - Sinalização WebRTC repassada pela API (/api/v1/signal);
-//   o áudio vai direto entre os clientes (WebRTC)
+// - Voz ao vivo PELO SERVIDOR (v1.6.0, sem WebRTC/TURN): WebSocket em
+//   GET /api/v1/audio com PCM 16 kHz; o servidor valida o floor e
+//   repassa só para quem deve ouvir (geral ou par do privado).
+//   Cada transmissão gera registro de auditoria (data/audit.jsonl);
+//   gravação de áudio só com RECORD_AUDIO=1 (desligada por padrão).
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const crypto = require("crypto");
 const store = require("./store");
+const { handleUpgrade } = require("./ws");
+const { AudioRelay } = require("./audio-relay");
+const audit = require("./audit");
 
 // Fonte única da versão: package.json. Toda mudança entregue sobe a
 // versão lá (ver "Versionamento" no README) e o layout mostra a atual.
@@ -135,6 +141,34 @@ const presence = new Map(); // userId -> { name, role, lastSeen, sse:Set<res> }
 let speaker = null;         // userId transmitindo no canal GERAL
 const calls = new Map();    // callId -> chamada privada ativa
 const userCall = new Map(); // userId -> callId
+// Relay de voz: o estado de floor/chamada daqui decide quem ouve;
+// o cliente nunca informa escopo (ver src/audio-relay.js).
+const relay = new AudioRelay({
+  userForToken(token) {
+    const userId = sessions.get(token);
+    const p = userId && presence.get(userId);
+    return p ? { id: userId, name: p.name, role: p.role } : null;
+  },
+  publicUser,
+  floorOf(userId) {
+    const call = currentCallOf(userId);
+    if (call) {
+      if (call.speaker !== userId) return null;
+      return { scope: "private", callId: call.id,
+        peerId: call.operatorId === userId ? call.targetId : call.operatorId };
+    }
+    return speaker === userId ? { scope: "general" } : null;
+  },
+  recipientsOf(userId, floor) {
+    if (floor.scope === "private") return [floor.peerId];
+    // Geral: todos os outros que não estão em chamada privada.
+    return [...presence.keys()].filter((id) => id !== userId && !userCall.has(id));
+  },
+  touchPresence(userId) {
+    const p = presence.get(userId);
+    if (p) p.lastSeen = Date.now();
+  },
+});
 let seq = 0;                // sequência dos eventos
 const eventLog = [];        // últimos eventos (para long-polling)
 const waiters = new Set();  // requisições de poll aguardando
@@ -202,6 +236,7 @@ function touchCall(call) { call.lastActivityAt = Date.now(); }
 
 function endCall(call, reason = "ended") {
   if (!calls.has(call.id)) return;
+  if (call.speaker) relay.endTransmission(call.speaker, "call-ended");
   calls.delete(call.id);
   userCall.delete(call.operatorId);
   userCall.delete(call.targetId);
@@ -215,10 +250,35 @@ function endCall(call, reason = "ended") {
   pushStatus(call.targetId);
 }
 
+// Floor privado: a central tem prioridade (toma o floor do
+// colaborador, encerrando a transmissão dele); o colaborador só fala
+// com o floor livre. Retorna true se concedeu.
+function grantPrivateFloor(call, userId) {
+  touchCall(call);
+  if (call.speaker && call.speaker !== userId && userId !== call.operatorId)
+    return false;
+  if (call.speaker && call.speaker !== userId)
+    relay.endTransmission(call.speaker, "preempted");
+  call.speaker = userId;
+  pushEvent("private-floor", { callId: call.id, speaker: userId },
+    { to: [call.operatorId, call.targetId] });
+  return true;
+}
+function releasePrivateFloor(call, userId) {
+  touchCall(call);
+  if (call.speaker === userId) {
+    call.speaker = null;
+    relay.endTransmission(userId, "floor-released");
+    pushEvent("private-floor", { callId: call.id, speaker: null },
+      { to: [call.operatorId, call.targetId] });
+  }
+}
+
 function removeUser(userId, reason = "left") {
   const p = presence.get(userId);
   if (!p) return;
   const call = currentCallOf(userId);
+  relay.userGone(userId); // encerra transmissão e fecha o canal de áudio
   presence.delete(userId);
   for (const [token, id] of sessions) if (id === userId) sessions.delete(token);
   if (speaker === userId) { speaker = null; pushEvent("floor", { speaker: null }); }
@@ -230,12 +290,13 @@ function removeUser(userId, reason = "left") {
 setInterval(() => {
   const now = Date.now();
   for (const [id, p] of [...presence]) {
-    if (p.sse.size) p.lastSeen = now; // conexão SSE aberta = presente
+    if (p.sse.size || relay.hasConnection(id)) p.lastSeen = now; // SSE/áudio aberto = presente
     else if (now - p.lastSeen > STALE_MS) removeUser(id, "timeout");
   }
   for (const call of [...calls.values()])
     if (now - call.lastActivityAt > privateTimeoutMs()) endCall(call, "timeout");
   sweepMessages(); // expira mensagens de voz vencidas (apaga o áudio)
+  audit.sweepRecordings(); // retenção das gravações (no máx. 1x/hora)
 }, 1000).unref();
 
 // ---------- HTTP helpers ----------
@@ -299,19 +360,23 @@ const server = http.createServer(async (req, res) => {
   // ----- APIs públicas -----
   if (route === "GET /api/v1/health") return send(res, 200, { ok: true, version: VERSION });
 
-  // Configuração para qualquer cliente (STUN/TURN e requisitos de entrada)
+  // Configuração para qualquer cliente (canal de áudio e requisitos)
   if (route === "GET /api/v1/config") {
-    const iceServers = [];
-    const stun = (process.env.STUN_URLS || "stun:stun.l.google.com:19302").split(",").map((u) => u.trim()).filter(Boolean);
-    if (stun.length) iceServers.push({ urls: stun });
-    if (process.env.TURN_URL) iceServers.push({
-      urls: process.env.TURN_URL,
-      username: process.env.TURN_USERNAME || "",
-      credential: process.env.TURN_CREDENTIAL || "",
-    });
     return send(res, 200, {
       version: VERSION,
-      iceServers,
+      // Voz ao vivo pelo servidor (WebSocket + PCM), sem WebRTC/TURN.
+      audio: {
+        transport: "websocket",
+        path: "/api/v1/audio",
+        format: "pcm_s16le",
+        sampleRate: 16000,
+        channels: 1,
+        frameMs: 20,
+        frameBytes: 640,
+      },
+      // Transparência: clientes podem avisar a equipe se a gravação
+      // de transmissões estiver ligada no servidor.
+      recordingEnabled: audit.recordingEnabled(),
       pinRequired: !!process.env.ROOM_PIN,
       // false = OPERATOR_PASSWORD não definida no servidor: papel central
       // indisponível (sem senha padrão, por segurança).
@@ -410,10 +475,8 @@ const server = http.createServer(async (req, res) => {
 
   // Eventos via SSE (web e plataformas com suporte).
   // Replay: o cliente passa ?cursor=<cursor do join> na primeira conexão
-  // e o EventSource manda Last-Event-ID nas reconexões. Sem reentregar
-  // os eventos perdidos, a sinalização WebRTC (answer/ICE) enviada
-  // enquanto o canal ainda não abriu — ou durante uma queda — sumia e
-  // a voz nunca conectava, mesmo com o floor concedido.
+  // e o EventSource manda Last-Event-ID nas reconexões, para não perder
+  // presença/floor/chamada privada que aconteceram durante uma queda.
   if (route === "GET /api/v1/events") {
     res.writeHead(200, {
       "Content-Type": "text/event-stream", "Cache-Control": "no-cache",
@@ -459,23 +522,6 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  // Sinalização WebRTC entre clientes (offer/answer/ice).
-  // Em chamada privada, sinalização só entre o par: nada vaza para terceiros
-  // nem do canal geral para quem está em privado.
-  if (route === "POST /api/v1/signal") {
-    const { to, kind, data } = await readBody(req);
-    if (!["offer", "answer", "ice"].includes(kind)) return fail(res, 400, "invalid_kind", "kind deve ser offer, answer ou ice");
-    if (!presence.has(to)) return fail(res, 404, "peer_offline", "usuário destino não está na sala");
-    const myCall = currentCallOf(me);
-    const peerCall = currentCallOf(to);
-    const sameCall = myCall && peerCall && myCall.id === peerCall.id;
-    if ((myCall || peerCall) && !sameCall)
-      return fail(res, 403, "private_call", "sinalização bloqueada: um dos lados está em chamada privada");
-    if (sameCall) touchCall(myCall);
-    pushEvent("signal", { from: me, kind, data, scope: sameCall ? "private" : "general" }, { to });
-    return send(res, 200, { ok: true });
-  }
-
   // ----- Chamada privada central -> colaborador -----
   // Iniciar (somente operador). Prioridade: libera o floor geral do alvo
   // (e do operador) mesmo se estiverem falando no canal geral.
@@ -491,7 +537,9 @@ const server = http.createServer(async (req, res) => {
     if (userCall.has(targetId)) return fail(res, 409, "target_busy", "colaborador já está em chamada privada");
 
     if (speaker === targetId || speaker === me) {
+      const previous = speaker;
       speaker = null;
+      relay.endTransmission(previous, "preempted");
       pushEvent("floor", { speaker: null });
     }
     const call = {
@@ -560,21 +608,11 @@ const server = http.createServer(async (req, res) => {
     // prioridade: se o colaborador estiver respondendo, o operador toma
     // o floor ao apertar; o colaborador só fala com o floor livre.
     if (action === "ptt/start") {
-      touchCall(call);
-      if (call.speaker && call.speaker !== me && me !== call.operatorId)
-        return send(res, 200, { granted: false, scope: "private", callId: call.id, speaker: call.speaker });
-      call.speaker = me;
-      pushEvent("private-floor", { callId: call.id, speaker: me },
-        { to: [call.operatorId, call.targetId] });
-      return send(res, 200, { granted: true, scope: "private", callId: call.id, speaker: me });
+      const granted = grantPrivateFloor(call, me);
+      return send(res, 200, { granted, scope: "private", callId: call.id, speaker: call.speaker });
     }
     if (action === "ptt/stop") {
-      touchCall(call);
-      if (call.speaker === me) {
-        call.speaker = null;
-        pushEvent("private-floor", { callId: call.id, speaker: null },
-          { to: [call.operatorId, call.targetId] });
-      }
+      releasePrivateFloor(call, me);
       return send(res, 200, { granted: false, scope: "private", callId: call.id, speaker: call.speaker });
     }
   }
@@ -768,27 +806,71 @@ const server = http.createServer(async (req, res) => {
     return fail(res, 404, "not_found", "rota não encontrada");
   }
 
+  // ----- Auditoria de transmissões (somente operador) -----
+  // GET /api/v1/audit?from=<ISO>&to=<ISO>&person=<nome|id>&limit=N
+  //   &format=json|csv — quem falou, quando, escopo/par, duração,
+  //   ouvintes e resultado. Sem áudio (gravação é outro endpoint).
+  if (route === "GET /api/v1/audit") {
+    if (myRole !== "operator")
+      return fail(res, 403, "operator_only", "auditoria somente para o operador da central");
+    const format = url.searchParams.get("format") || "json";
+    if (!["json", "csv"].includes(format))
+      return fail(res, 400, "invalid_format", "format deve ser json ou csv");
+    const { total, transmissions } = audit.listAudit({
+      from: url.searchParams.get("from"),
+      to: url.searchParams.get("to"),
+      person: url.searchParams.get("person"),
+      limit: url.searchParams.get("limit"),
+    });
+    if (format === "csv") {
+      res.writeHead(200, {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Disposition": 'attachment; filename="sentinela-auditoria.csv"',
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+      });
+      return res.end("\uFEFF" + audit.auditToCsv(transmissions)); // BOM p/ Excel
+    }
+    return send(res, 200, { total, recordingEnabled: audit.recordingEnabled(), transmissions });
+  }
+
+  // Download da gravação de uma transmissão (só operador, só se
+  // RECORD_AUDIO=1 estava ligado e a retenção não apagou o arquivo).
+  const auditAudioMatch = url.pathname.match(/^\/api\/v1\/audit\/([^/]+)\/audio$/);
+  if (req.method === "GET" && auditAudioMatch) {
+    if (myRole !== "operator")
+      return fail(res, 403, "operator_only", "gravação somente para o operador da central");
+    const entry = audit.getAudit(auditAudioMatch[1]);
+    if (!entry) return fail(res, 404, "audit_not_found", "transmissão não encontrada na auditoria");
+    if (!entry.recording)
+      return fail(res, 404, "recording_unavailable",
+        "esta transmissão não foi gravada (RECORD_AUDIO desligado na época)");
+    const full = audit.recordingPath(entry.id);
+    if (!fs.existsSync(full))
+      return fail(res, 404, "recording_unavailable",
+        "gravação apagada pela retenção ou indisponível");
+    const audio = fs.readFileSync(full);
+    res.writeHead(200, {
+      "Content-Type": "audio/wav",
+      "Content-Length": audio.length,
+      "Content-Disposition": `attachment; filename="transmissao-${entry.id}.wav"`,
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+    });
+    return res.end(audio);
+  }
+
   // Apertar / soltar o botão de falar. Se estiver em chamada privada,
   // o mesmo botão responde dentro do privado (floor da chamada);
   // senão, é o floor do canal geral, como antes.
   if (route === "POST /api/v1/ptt/start" || route === "POST /api/v1/ptt/stop") {
     const call = currentCallOf(me);
     if (call) {
-      const action = route.endsWith("/start") ? "ptt/start" : "ptt/stop";
-      touchCall(call);
-      if (action === "ptt/start") {
-        if (call.speaker && call.speaker !== me && me !== call.operatorId)
-          return send(res, 200, { granted: false, scope: "private", callId: call.id, speaker: call.speaker });
-        call.speaker = me;
-        pushEvent("private-floor", { callId: call.id, speaker: me },
-          { to: [call.operatorId, call.targetId] });
-        return send(res, 200, { granted: true, scope: "private", callId: call.id, speaker: me });
+      if (route === "POST /api/v1/ptt/start") {
+        const granted = grantPrivateFloor(call, me);
+        return send(res, 200, { granted, scope: "private", callId: call.id, speaker: call.speaker });
       }
-      if (call.speaker === me) {
-        call.speaker = null;
-        pushEvent("private-floor", { callId: call.id, speaker: null },
-          { to: [call.operatorId, call.targetId] });
-      }
+      releasePrivateFloor(call, me);
       return send(res, 200, { granted: false, scope: "private", callId: call.id, speaker: call.speaker });
     }
     if (route === "POST /api/v1/ptt/start") {
@@ -801,6 +883,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (speaker === me) {
       speaker = null;
+      relay.endTransmission(me, "floor-released");
       pushEvent("floor", { speaker: null });
       pushStatus(me);
     }
@@ -808,6 +891,21 @@ const server = http.createServer(async (req, res) => {
   }
 
   return fail(res, 404, "not_found", "rota não encontrada");
+});
+
+// Canal de áudio: upgrade WebSocket em GET /api/v1/audio (WSS quando
+// atrás de HTTPS, ex.: Render). Autenticação é a primeira mensagem
+// do canal — token em URL é recusado de propósito.
+server.on("upgrade", (req, socket, head) => {
+  const url = new URL(req.url, "http://localhost");
+  if (url.pathname !== "/api/v1/audio" || url.searchParams.has("token")) {
+    socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  const accepted = relay.accept();
+  const conn = handleUpgrade(req, socket, head, accepted.callbacks);
+  if (conn) accepted.attach(conn);
 });
 
 if (require.main === module) {
@@ -819,6 +917,9 @@ if (require.main === module) {
         if (net.family === "IPv4" && !net.internal) console.log(`Na rede local:    http://${net.address}:${PORT}`);
     if (!process.env.OPERATOR_PASSWORD)
       console.log("Aviso: OPERATOR_PASSWORD não definida — papel de operador (central) indisponível.");
+    if (audit.recordingEnabled())
+      console.log("Aviso: RECORD_AUDIO=1 — transmissões estão sendo GRAVADAS em data/recordings/ " +
+        `(retenção de ${audit.recordingRetentionDays()} dias). Veja o aviso legal no README.`);
   });
 }
 module.exports = server;

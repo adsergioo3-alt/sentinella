@@ -46,6 +46,9 @@
         <p id="recordStatus" class="hint"></p>
         <h3>Mensagens enviadas</h3>
         <ul id="sentMessages"></ul>
+        <div class="row">
+          <button id="auditBtn" type="button">🧾 Auditoria de transmissões</button>
+        </div>
       </section>
       <h2>Na sala</h2>
       <ul id="users"></ul>
@@ -54,7 +57,6 @@
     </section>
     <footer id="versionFooter" class="hint">Sentinela PTT</footer>
   </main>
-  <div id="audios"></div>
 
   <!-- Diagnóstico: botão sempre visível + modal de logs da sessão -->
   <button id="logsBtn" type="button" title="Ver logs de diagnóstico desta sessão">📋 Logs</button>
@@ -73,6 +75,21 @@
         <label class="logsAuto"><input id="logsAutoScroll" type="checkbox" checked> Rolagem automática</label>
       </div>
       <pre id="logsView" tabindex="0"></pre>
+    </div>
+  </div>
+  <!-- Auditoria (só central): transmissões recentes + exportação -->
+  <div id="auditOverlay" hidden>
+    <div id="auditModal" role="dialog" aria-modal="true" aria-labelledby="auditTitle">
+      <div class="logsHead">
+        <h2 id="auditTitle">🧾 Auditoria de transmissões</h2>
+        <button id="auditCloseBtn" type="button" title="Fechar (Esc)" aria-label="Fechar auditoria">✕</button>
+      </div>
+      <p class="logsHint" id="auditNote">Quem falou, quando, para quem e por quanto tempo.</p>
+      <div class="logsTools">
+        <button id="auditRefreshBtn" type="button">🔄 Atualizar</button>
+        <button id="auditCsvBtn" type="button">⬇️ Exportar CSV</button>
+      </div>
+      <ul id="auditList"></ul>
     </div>
   </div>
   <script src="app.js"></script>

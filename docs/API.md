@@ -5,11 +5,16 @@ Base: `http://IP-DO-SERVIDOR:3000/api/v1`
 Qualquer plataforma (web, Android, iOS, desktop, outro servidor) cria um
 cliente de rádio usando só estas APIs. O servidor cuida de: entrada na sala,
 presença/status, controle de quem fala (canal geral e chamada privada) e
-repasse da sinalização. O **áudio ao vivo** vai direto entre os clientes
-via **WebRTC** (cada plataforma usa sua biblioteca WebRTC e troca
-offer/answer/ice pela API de sinalização). Além disso, a central pode
-**gravar uma mensagem de voz** para um colaborador pelo nome — online ou
-offline — e ele ouve automaticamente ao entrar/reconectar.
+**relay da voz ao vivo**: desde a v1.6.0 o áudio passa pelo servidor num
+WebSocket (`GET /api/v1/audio`) com PCM cru — **sem WebRTC e sem TURN**
+(que falhava entre redes diferentes). É uma única conexão TCP/TLS de saída
+para o servidor, igual ao HTTPS: atravessa NAT de operadora e rede fechada
+sem configuração extra. Além disso, a central pode **gravar uma mensagem
+de voz** para um colaborador pelo nome — online ou offline — e ele ouve
+automaticamente ao entrar/reconectar. Cada transmissão ao vivo gera um
+**registro de auditoria** (quem falou, quando, para quem); gravar o áudio
+das transmissões é opcional e **desligado por padrão** (ver "Auditoria e
+gravação").
 
 ## Papéis
 
@@ -31,8 +36,11 @@ offline — e ele ouve automaticamente ao entrar/reconectar.
 1. Coloca o nome e clica em entrar → `POST /join`
 2. Guarda o `token` recebido e usa em todas as chamadas seguintes
 3. Escuta eventos (`GET /events` SSE ou `GET /events/poll` long-polling)
-4. Conecta o áudio WebRTC com quem já está na sala (`POST /signal`)
-5. Segura o botão → `POST /ptt/start`; solta → `POST /ptt/stop`
+4. Abre o canal de áudio (WebSocket `GET /api/v1/audio`, autentica com o
+   token na primeira mensagem — ver "Canal de áudio") e já ouve quem
+   transmitir, sem interagir
+5. Segura o botão → `POST /ptt/start`; com `granted: true`, envia frames
+   PCM pelo WebSocket; solta → para de enviar e `POST /ptt/stop`
    (em chamada privada, o mesmo botão responde dentro do privado)
 6. Ao receber `private-call-incoming`: tocar bipe curto, abrir o áudio da
    central automaticamente, manter o microfone mudo, confirmar com
@@ -67,21 +75,20 @@ offline — e ele ouve automaticamente ao entrar/reconectar.
   Dentro do privado, se o colaborador estiver respondendo e o operador
   apertar o PTT, o operador toma o floor; o colaborador só fala com o
   floor privado livre.
-- **Isolamento:** eventos e sinalização da chamada vão só para o par.
-  `POST /signal` entre quem está em privado e terceiros retorna
-  `403 private_call`. Os demais veem apenas o status público
-  `"private"` (em privado/ocupado), sem conteúdo.
-  No cliente, durante o privado: cortar o áudio geral dos dois lados
-  (ex.: `RTCRtpSender.replaceTrack(null)` para terceiros e áudios
-  gerais mudos), como faz o cliente web de referência.
-- **Timeout de inatividade:** sem atividade (PTT/sinalização/entrega)
+- **Isolamento:** eventos da chamada vão só para o par e o **áudio é
+  isolado no servidor**: em privado, os frames PCM só são repassados ao
+  par, e quem está em privado não recebe o canal geral. Os demais veem
+  apenas o status público `"private"` (em privado/ocupado), sem conteúdo.
+  O cliente não precisa (nem consegue) filtrar: o escopo nunca vem dele.
+- **Timeout de inatividade:** sem atividade (PTT/entrega)
   por `PRIVATE_CALL_TIMEOUT_MS` (padrão 5 minutos), a chamada encerra
   sozinha com `reason: "timeout"` e os dois voltam ao canal geral.
 - Encerrar: operador ou colaborador via `POST /calls/{id}/end`;
   se um dos dois sair da sala, encerra com `reason: "peer-left"`.
 - **Registro:** cada chamada grava metadados em `data/state.json`
   (`callLog`, últimas 200): quem chamou quem, início, entrega e fim.
-  **Nunca grava áudio.**
+  Cada transmissão dentro dela também entra na auditoria (abaixo).
+  **Áudio só é gravado se `RECORD_AUDIO=1`** (desligado por padrão).
 - Chamada privada exige o colaborador online: offline retorna
   `404 peer_offline`. Para ele, use a mensagem de voz gravada (abaixo).
 
@@ -124,6 +131,83 @@ offline — e ele ouve automaticamente ao entrar/reconectar.
   o autoplay, o cliente web mostra um único botão de ouvir — no Android
   (foreground service) a reprodução é automática de verdade.
 
+## Canal de áudio (voz ao vivo pelo servidor)
+
+Contrato fixo — clientes Android/C#/web são feitos contra ele:
+
+- **Transporte:** WebSocket (RFC 6455) no mesmo serviço, upgrade em
+  `GET /api/v1/audio` (`wss://` quando o servidor está atrás de HTTPS,
+  ex.: Render). Sem dependências no servidor: handshake, frames
+  binários/texto, ping/pong, close e fragmentação são implementados em
+  `src/ws.js`.
+- **Autenticação:** primeira mensagem de texto JSON, em até 5 s:
+  `{ "type": "auth", "token": "<token de sessão do /join>" }`.
+  O servidor responde `{ "type": "ready", "user": { "id": "...",
+  "name": "...", "role": "...", "status": "..." }, "audio": { ... },
+  "recordingEnabled": false }` ou envia `{ "type": "error",
+  "code": "unauthorized" }` e fecha. **Token nunca em URL nem em log**
+  (upgrade com `?token=` é recusado).
+- **Formato:** PCM 16-bit little-endian, **16000 Hz, mono**, frames de
+  **20 ms** (320 amostras = **640 bytes**). O cliente envia frames
+  **binários crus** de PCM enquanto transmite. O servidor aceita frames
+  de 320–1280 bytes (múltiplo de 2) e limita a taxa (balde de fichas:
+  rajada de 64 KB, reposição de 48 KB/s; PCM normal usa 32 KB/s) —
+  excesso é descartado.
+- **Floor:** frame só é repassado se o transmissor tiver o floor no
+  escopo atual (geral, ou privado com o par), decidido pelo servidor a
+  partir do estado de floor/chamada. Sem floor = descartado (e contado
+  em log do servidor). Peça o floor antes (`POST /ptt/start`) e só
+  capture/envie com `granted: true`; ao soltar, pare de enviar e chame
+  `POST /ptt/stop`.
+- **Recepção:** o servidor envia, nesta ordem, uma mensagem de texto
+  `{ "type": "tx-start", "from": "<nome>", "fromId": "<id>",
+  "scope": "general" | "private" }`, os frames binários PCM e
+  `{ "type": "tx-end", "fromId": "<id>" }` ao parar (floor liberado,
+  silêncio > 300 ms sem frame aceito, ou desconexão). No geral ouvem
+  todos os outros que não estão em privado; no privado, **só o par**.
+  Nunca volta ao próprio transmissor. Quem entra no meio de uma
+  transmissão recebe `tx-start` antes dos próximos frames.
+- **Reprodução:** toque automaticamente, sem interação. Use um jitter
+  buffer simples (acumular ~60–100 ms e agendar a reprodução contínua;
+  o cliente web usa 90 ms e reancora em caso de atraso).
+- **Reconexão:** se o WebSocket cair, reconecte com backoff e
+  reautentique com o mesmo token. Se a autenticação for recusada
+  (sessão expirada/servidor reiniciou), faça `/join` de novo e
+  reconecte eventos + áudio. O servidor manda ping a cada 25 s e fecha
+  conexão sem atividade por 60 s; responda pong (bibliotecas fazem
+  sozinhas).
+- **Banda:** PCM 16 kHz × 16 bits = **256 kbps por ouvinte** (32 KB/s)
+  + overhead pequeno de WebSocket/TCP/TLS. O transmissor envia 256 kbps
+  uma vez; o servidor gasta 256 kbps × nº de ouvintes na saída. Por que
+  PCM e não um codec (Opus etc.): zero dependência e zero CPU de codec
+  no servidor e nos clientes (Android `AudioRecord`/`AudioTrack` e C#
+  WASAPI/NAudio falam PCM nativamente), latência mínima e simplicidade
+  — o custo é banda, aceitável para equipes pequenas de rádio PTT. Se
+  um dia a banda apertar, o caminho é trocar o formato dos frames
+  mantendo o mesmo canal/floor/auditoria.
+
+## Auditoria e gravação de transmissões
+
+- Cada transmissão ao vivo (do primeiro frame aceito ao fim) gera um
+  registro em `data/audit.jsonl` (JSONL com rotação por tamanho:
+  5 MB por arquivo, mantém 3 — `audit.jsonl`, `.1`, `.2`): `id`,
+  `startedAt`/`endedAt` (ISO), `durationMs`, `speaker` (nome/id/papel),
+  `scope`, `peer` (no privado), `frames`, `bytes`, `listeners`
+  (ouvintes alcançados) + `listenerNames`, `result`
+  (`delivered` | `no-listeners` | `interrupted`), `endReason` e
+  `recording` (arquivo WAV ou `null`). Sem segredos.
+- Consulta/exportação só para o operador: `GET /audit` (filtros
+  `from`/`to`/`person`/`limit`, `format=json|csv`) e download da
+  gravação em `GET /audit/{id}/audio`.
+- **Gravação de áudio DESLIGADA por padrão.** Com `RECORD_AUDIO=1`, cada
+  transmissão vira `data/recordings/<id>.wav` (PCM 16 kHz mono), ligada
+  ao registro pelo campo `recording`, com retenção de
+  `RECORDING_RETENTION_DAYS` dias (padrão 7) e limpeza automática.
+  `GET /config` e o `ready` do canal informam `recordingEnabled` para
+  os clientes poderem avisar a equipe. **Antes de ligar em produção,
+  leia o aviso de consentimento/legislação trabalhista e privacidade
+  no README.**
+
 ## Autenticação
 
 Depois do `/join`, envie o token em todas as chamadas:
@@ -133,13 +217,18 @@ Authorization: Bearer SEU_TOKEN
 ```
 
 No SSE, como nem toda plataforma permite header, também aceita
-`GET /events?token=SEU_TOKEN`.
+`GET /events?token=SEU_TOKEN`. No canal de áudio (WebSocket), o token
+vai na primeira mensagem (`{"type":"auth","token":"..."}`), nunca na URL.
 
 ## Endpoints
 
 ### GET /config — configuração do cliente (sem token)
 ```json
-{ "version": "1.5.2", "iceServers": [{ "urls": ["stun:stun.l.google.com:19302"] }],
+{ "version": "1.6.0",
+  "audio": { "transport": "websocket", "path": "/api/v1/audio",
+    "format": "pcm_s16le", "sampleRate": 16000, "channels": 1,
+    "frameMs": 20, "frameBytes": 640 },
+  "recordingEnabled": false,
   "pinRequired": true,
   "operatorAvailable": true,
   "privateCallTimeoutMs": 300000,
@@ -152,7 +241,7 @@ não ofereça entrada de central.
 
 ### GET /health — servidor vivo? (sem token)
 ```json
-{ "ok": true, "version": "1.5.2" }
+{ "ok": true, "version": "1.6.0" }
 ```
 
 ### GET /room — sala, quem está online e quem fala (sem token)
@@ -182,7 +271,7 @@ Resposta:
   "pendingMessages": [],
   "cursor": 12 }
 ```
-`peers` = quem já estava na sala (conecte o WebRTC com eles).
+`peers` = quem já estava na sala. Abra o canal de áudio em seguida.
 `pendingMessages` = mensagens de voz da central aguardando este nome
 (toque em sequência, automaticamente). Para a central vem sempre vazio.
 `cursor` = ponto de partida para o long-polling de eventos.
@@ -197,8 +286,8 @@ Resposta inclui `status` e `privateCall` atual (ou `null`).
 Stream `text/event-stream`, uma linha `data: {...}` por evento, com
 `id: <seq>` em cada evento. **Passe `?cursor=<cursor do /join>` na
 primeira conexão**: o servidor reentrega os eventos entre o join e a
-abertura do canal (sinalização WebRTC inclusa — sem isso, answer/ICE
-enviados nesse intervalo se perdem e a voz não conecta). Nas
+abertura do canal (presença/floor/chamada privada desse intervalo não
+se perdem). Nas
 reconexões, o header `Last-Event-ID` (automático no `EventSource`)
 faz o mesmo papel; clientes sem `EventSource` devem guardar o último
 `seq` aplicado, passar como `cursor` ao reconectar e ignorar eventos
@@ -208,12 +297,6 @@ repetidos (`seq` menor ou igual ao já aplicado).
 Para plataformas sem SSE: a chamada espera até 20s por eventos novos.
 Resposta: `{ "events": [...], "cursor": 15 }` — use o novo `cursor` na
 próxima chamada, em loop. Cada poll também conta como heartbeat.
-
-### POST /signal — sinalização WebRTC para outro usuário
-Requisição: `{ "to": "ID_DO_USUARIO", "kind": "offer|answer|ice", "data": { } }`
-O destino recebe um evento `signal` com `from`, `kind`, `data` e
-`scope` (`general` ou `private`). Em chamada privada, sinalização com
-terceiros é bloqueada (`403 private_call`).
 
 ### POST /ptt/start — apertar para falar
 No canal geral: `{ "granted": true, "scope": "general", "speaker": "SEU_ID" }`
@@ -285,6 +368,25 @@ e `?limit=N` (padrão 100, máx. 500).
 ### POST /messages/{id}/cancel — cancelar (somente operador, só pendente)
 Fora de `pending`: `409 not_pending`. Apaga o áudio.
 
+### GET /audit — auditoria de transmissões (somente operador)
+Filtros: `?from=<ISO>&to=<ISO>&person=<nome parcial ou id>&limit=N`
+(padrão 100, máx. 1000) e `?format=json|csv` (padrão json; csv baixa
+arquivo com separador `;`, abre no Excel). Mais recentes primeiro.
+```json
+{ "total": 42, "recordingEnabled": false,
+  "transmissions": [{ "id": "...", "startedAt": "...", "endedAt": "...",
+    "durationMs": 3200, "speaker": { "id": "...", "name": "Central", "role": "operator" },
+    "scope": "private", "peer": { "id": "...", "name": "Eli" },
+    "frames": 160, "bytes": 102400, "listeners": 1, "listenerNames": ["Eli"],
+    "result": "delivered", "endReason": "floor-released", "recording": null }] }
+```
+Colaborador recebe `403 operator_only`; `format` inválido, `400 invalid_format`.
+
+### GET /audit/{id}/audio — baixar gravação da transmissão (somente operador)
+WAV (PCM 16 kHz mono) se `RECORD_AUDIO=1` estava ligado na época e a
+retenção não apagou. Sem gravação: `404 recording_unavailable`;
+transmissão desconhecida: `404 audit_not_found`.
+
 ## Eventos recebidos
 
 | type                      | campos                    | quem recebe        |
@@ -294,7 +396,6 @@ Fora de `pending`: `409 not_pending`. Apaga o áudio.
 | `user-left`               | `userId`, `reason`        | todos              |
 | `user-status`             | `user {id,name,role,status}` | todos           |
 | `floor`                   | `speaker` (ou null)       | todos (canal geral)|
-| `signal`                  | `from`,`kind`,`data`,`scope` | só o destino    |
 | `private-call-incoming`   | `call`                    | só o colaborador   |
 | `private-call-started`    | `call`                    | só o operador      |
 | `private-call-delivered`  | `call`                    | só o operador      |
@@ -313,11 +414,12 @@ Todo evento tem `seq` (número crescente) e `ts` (data/hora ISO).
 { "error": { "code": "unauthorized", "message": "token inválido..." } }
 ```
 Códigos: `invalid_name` (400), `invalid_role` (400),
-`invalid_target` (400), `invalid_kind` (400), `unauthorized` (401),
+`invalid_target` (400), `invalid_format` (400), `unauthorized` (401),
 `invalid_pin` (401), `invalid_operator_password` (401),
 `operator_unavailable` (403), `operator_only` (403),
-`private_call` (403), `not_participant` (403), `target_only` (403),
+`not_participant` (403), `target_only` (403),
 `peer_offline` (404), `call_not_found` (404), `not_found` (404),
+`audit_not_found` (404), `recording_unavailable` (404),
 `operator_busy` (409), `target_busy` (409), `not_pending` (409),
 `message_expired` (410), `message_unavailable` (410),
 `message_too_large` (413), `unsupported_audio` (415),
@@ -365,6 +467,11 @@ curl -X POST http://localhost:3000/api/v1/messages/ID_DA_MENSAGEM/played \
 curl http://localhost:3000/api/v1/messages -H 'Authorization: Bearer TOKEN_DA_CENTRAL'
 curl -X POST http://localhost:3000/api/v1/messages/ID_DA_MENSAGEM/cancel \
   -H 'Authorization: Bearer TOKEN_DA_CENTRAL'
+
+# central consulta a auditoria de transmissões e exporta CSV
+curl "http://localhost:3000/api/v1/audit?limit=20" -H 'Authorization: Bearer TOKEN_DA_CENTRAL'
+curl "http://localhost:3000/api/v1/audit?format=csv&person=Eli" \
+  -H 'Authorization: Bearer TOKEN_DA_CENTRAL' -o auditoria.csv
 ```
 
 ## Variáveis de ambiente do servidor
@@ -379,18 +486,23 @@ curl -X POST http://localhost:3000/api/v1/messages/ID_DA_MENSAGEM/cancel \
 | `VOICE_MESSAGE_TTL_MS` | prazo para ouvir antes de expirar (padrão 86400000 = 24 h) |
 | `VOICE_MESSAGE_RETENTION_MS` | retenção dos metadados encerrados (padrão 7 dias) |
 | `SENTINELA_DATA_DIR` | pasta de dados alternativa (testes; padrão `data/`) |
-| `STUN_URLS` | servidores STUN separados por vírgula |
-| `TURN_URL` / `TURN_USERNAME` / `TURN_CREDENTIAL` | TURN opcional p/ redes fechadas |
+| `RECORD_AUDIO` | `1` grava WAV de cada transmissão (padrão: desligado) |
+| `RECORDING_RETENTION_DAYS` | dias até apagar gravações (padrão 7) |
+| `AUDIT_MAX_BYTES` | tamanho p/ rotacionar `audit.jsonl` (padrão 5 MB, mantém 3 arquivos) |
+| `AUDIO_AUTH_TIMEOUT_MS` | prazo p/ autenticar no canal de áudio (padrão 5000) |
 
 ## Observações para clientes nativos (Android)
 
-- Áudio: use a biblioteca WebRTC da plataforma; o servidor não processa áudio.
-- Busque os `iceServers` em `GET /config` (STUN já vem configurado;
-  TURN é opcional via variáveis de ambiente do servidor).
-- Mantenha o microfone mudo e só desmute com `granted: true`; mute ao soltar
-  o botão ou ao receber `floor`/`private-floor` com outro `speaker`.
+- Áudio: WebSocket em `GET /api/v1/audio` (ver "Canal de áudio"):
+  autentique com o token na primeira mensagem, envie PCM 16 kHz mono
+  (16-bit LE, frames de 20 ms = 640 bytes) só com o floor concedido e
+  toque os frames recebidos entre `tx-start`/`tx-end` com um jitter
+  buffer de ~60–100 ms. Sem WebRTC, sem STUN/TURN.
+- Mantenha o microfone mudo e só capture com `granted: true`; pare de
+  capturar/enviar ao soltar o botão ou ao receber
+  `floor`/`private-floor` com outro `speaker`.
 - **Ouvir sem interagir:** rode um **foreground service** com notificação
-  persistente, mantenha SSE/long-polling + WebRTC vivos com a tela apagada,
+  persistente, mantenha SSE/long-polling + WebSocket de áudio vivos com a tela apagada,
   e ao receber `private-call-incoming` toque o bipe, abra o áudio
   (audio focus, abaixando música/GPS) e confirme `delivered` — tudo sem
   toque na tela. Responder é só o botão PTT (grande na tela ou botão do

@@ -1,37 +1,36 @@
-# Sentinela PTT 📻 — v1.5.2
+# Sentinela PTT 📻 — v1.6.0
 
-> **v1.5.2:** correção a partir dos logs reais de 2026-12-29 — peer
-> WebRTC idempotente por sessão (um `RTCPeerConnection` por par, offer
-> única, sem candidatos duplicados), log com id curto de cada sessão
-> para diferenciar duas sessões com o mesmo nome, e resumo ICE após
-> 6s/15s (estados e tipos de candidato dos dois lados; sem candidato
-> relay/TURN e sem conectar, avisa que NAT fechado é o suspeito).
->
-> **v1.5.0:** modal de **logs de diagnóstico** no cliente web — botão
-> discreto "📋 Logs" sempre visível (canto inferior direito) abre um
-> modal com as últimas 300 entradas da sessão (horário, nível
-> info/aviso/erro): entrada na sala, SSE, presença, floor, chamada
-> privada, mensagens de voz e WebRTC por par (peer, estados de
-> conexão/ICE/sinalização, offer/answer, candidatos ICE por tipo com IP
-> mascarado, track remota, microfone, erros de API/autoplay). Botões
-> Copiar, Baixar .txt e Limpar, com rolagem automática opcional.
-> **Nunca registra PIN, senha da central, token ou conteúdo de
-> mensagens.** Se o áudio falhar, abra os logs, copie e envie para
-> análise. Layout slim do operador e visão do colaborador intactos.
+> **v1.6.0 — voz pelo servidor, sem TURN:** o áudio ao vivo não vai
+> mais direto entre os aparelhos (WebRTC mesh, que falhava entre redes
+> diferentes sem servidor TURN). Agora cada cliente abre um
+> **WebSocket no próprio servidor** (`GET /api/v1/audio`), autentica
+> com o token de sessão e troca **PCM 16 kHz** (16-bit, mono, frames
+> de 20 ms). O servidor valida quem tem o floor e repassa a voz só
+> para quem deve ouvir — no geral, todos os outros fora de privado;
+> no privado, só o par. É uma conexão TCP/TLS de saída igual ao
+> HTTPS, então atravessa NAT de operadora sem configuração extra.
+> **Auditoria:** cada transmissão fica registrada (quem falou, quando,
+> escopo/par, duração, ouvintes, resultado) em `data/audit.jsonl`,
+> consultável/exportável pela central (botão 🧾 Auditoria ou
+> `GET /api/v1/audit`). **Gravação de áudio desligada por padrão** —
+> só com `RECORD_AUDIO=1` (ver aviso legal abaixo). APIs de presença,
+> floor, chamada privada e mensagem de voz gravada continuam as
+> mesmas; saíram a sinalização WebRTC (`/signal`) e o STUN/TURN.
+> Contrato completo do canal em [docs/API.md](docs/API.md).
 
-
-> **v1.4.1:** correção do áudio ao vivo no cliente web — ninguém ouvia
-> ninguém (presença/floor OK) porque o sender era esvaziado antes da
-> offer/answer e a m-line nascia sem envio. Agora cada peer tem um clone
-> próprio da track do microfone, sempre presente e mudo fora do floor
-> (no privado, só o clone do par abre). Layout slim da v1.4.0 mantido.
-> Se mesmo assim o áudio não fechar entre redes diferentes (ex.: 4G de
-> operadora com NAT fechado), configure TURN no servidor
-> (`TURN_URL`/`TURN_USERNAME`/`TURN_CREDENTIAL`) — hoje só há STUN.
 Rádio PTT **API-first** para equipes de segurança: uma sala fixa
 (Sala Geral), sem banco de dados (sala, usuários, registro de chamadas e
 metadados das mensagens em `data/state.json`; áudio das mensagens em
-`data/messages/`), sem dependências — só Node.js.
+`data/messages/`; auditoria em `data/audit.jsonl`), sem dependências —
+só Node.js (inclusive o WebSocket, implementado em `src/ws.js`).
+
+**Banda do áudio ao vivo:** PCM 16 kHz × 16 bits = **256 kbps por
+ouvinte** (32 KB/s). Quem fala envia 256 kbps uma vez; o servidor gasta
+256 kbps × nº de ouvintes na saída. Por que PCM e não um codec: zero
+dependência e zero CPU de codec no servidor e nos clientes (Android e
+C# falam PCM nativamente), latência mínima e simplicidade — o custo é
+banda, aceitável para equipes pequenas. E sem TURN: a voz usa a mesma
+conexão de saída do HTTPS, que funciona em qualquer rede.
 
 Dois papéis:
 
@@ -72,6 +71,11 @@ ROOM_PIN=1234 OPERATOR_PASSWORD='troque-esta-senha' PORT=3001 npm start
 - `VOICE_MESSAGE_MAX_BYTES` — tamanho máximo da mensagem de voz
   (padrão: 2 MB). `VOICE_MESSAGE_TTL_MS` — prazo para ouvir antes de
   expirar (padrão: 24 h).
+- `RECORD_AUDIO` — `1` grava um WAV de cada transmissão em
+  `data/recordings/` (**padrão: desligado**; leia o aviso abaixo).
+  `RECORDING_RETENTION_DAYS` — dias até apagar as gravações (padrão 7).
+- `AUDIT_MAX_BYTES` — tamanho para rotacionar `data/audit.jsonl`
+  (padrão 5 MB, mantém 3 arquivos).
 - Neste computador: http://localhost:3000
 - Outro aparelho na mesma rede: http://IP-DO-COMPUTADOR:3000
 
@@ -82,12 +86,13 @@ ROOM_PIN=1234 OPERATOR_PASSWORD='troque-esta-senha' PORT=3001 npm start
    (prioridade da central).
 3. No aparelho dele: bipe curto, voz da central sai automaticamente,
    microfone mudo. Ele só aperta o botão se quiser responder.
-4. Os demais veem apenas “🔒 em privado” — não ouvem nem recebem a
-   sinalização da chamada, e o canal geral fica cortado para o par.
+4. Os demais veem apenas “🔒 em privado” — o isolamento é feito no
+   servidor, que só repassa o áudio ao par e corta o geral para os dois.
 5. A central encerra (ou o colaborador, ou 5 min sem atividade) e os
    dois voltam ao canal geral.
 6. Fica registro de quem chamou quem, horário e entrega em
-   `data/state.json` (`callLog`) — **sem gravar áudio**.
+   `data/state.json` (`callLog`) e de cada transmissão na auditoria —
+   **sem gravar áudio** (a menos que `RECORD_AUDIO=1`, abaixo).
 
 ## Como funciona a mensagem de voz para offline
 
@@ -112,19 +117,51 @@ ROOM_PIN=1234 OPERATOR_PASSWORD='troque-esta-senha' PORT=3001 npm start
    compartilhado, não conta individual — quem entrar com o mesmo nome
    recebe as mensagens daquele nome.
 
+## Auditoria e gravação das transmissões
+
+Toda transmissão ao vivo (geral ou privada) gera um registro em
+`data/audit.jsonl`: quem falou (nome/papel), início/fim, duração,
+escopo e par no privado, frames/bytes, quantos ouviram e o resultado
+(entregue / sem ouvintes / interrompida). O arquivo rotaciona por
+tamanho (5 MB, mantém 3). A central consulta no cliente web pelo botão
+**🧾 Auditoria de transmissões** ou pela API `GET /api/v1/audit`
+(filtros por período/pessoa, exportação CSV) — só o operador acessa.
+
+**Gravação de áudio: desligada por padrão.** Ligando `RECORD_AUDIO=1`
+no servidor, cada transmissão também vira um WAV em
+`data/recordings/<id>.wav`, ligado ao registro de auditoria, apagado
+automaticamente após `RECORDING_RETENTION_DAYS` dias (padrão 7) e
+baixável só pela central (`GET /api/v1/audit/{id}/audio`). Os clientes
+são avisados (`recordingEnabled` no `/config` e no canal de áudio).
+
+> ⚠️ **Antes de ligar a gravação em produção:** gravar a voz da equipe
+> envolve **consentimento, legislação trabalhista e privacidade**
+> (no Brasil, também a LGPD). Informe formalmente todos os
+> colaboradores de que as transmissões do rádio são gravadas, para
+> qual finalidade (ex.: segurança, apuração de ocorrências), por
+> quanto tempo ficam guardadas e quem pode ouvi-las; colha o
+> consentimento/ciência por escrito quando cabível e restrinja o
+> acesso às gravações ao mínimo necessário. Este aviso não substitui
+> orientação jurídica — valide com um advogado trabalhista antes de
+> usar gravações para qualquer medida disciplinar.
+
 ## Testar a API
 
 ```bash
 npm test
 ```
 
-Simula clientes usando só HTTP: entrar, presença, sinalização, PTT geral,
+Simula clientes usando só HTTP + WebSocket: entrar, presença, PTT geral,
 o fluxo completo da chamada privada (login da central com/sem senha,
 colaborador proibido de iniciar, evento só para o alvo, floor liberado,
-entrega, prioridade, encerramento, histórico e timeout) e o das
+entrega, prioridade, encerramento, histórico e timeout), o das
 mensagens de voz (envio para offline, terceiro sem acesso, entrega ao
-entrar, status até ouvida, cancelamento, limite de tamanho e expiração).
-Os testes usam pasta de dados temporária e não sujam `data/`.
+entrar, status até ouvida, cancelamento, limite de tamanho e expiração)
+e o do **relay de voz** (geral entrega aos outros e não ao transmissor,
+privado só ao par, sem floor não entrega, auth inválida fecha,
+auditoria registra, endpoint só do operador, gravação desligada por
+padrão não cria arquivo e ligada gera WAV). Os testes usam pasta de
+dados temporária e não sujam `data/`.
 
 ## Estrutura
 
@@ -133,9 +170,14 @@ sentinela-ptt/
 ├── package.json
 ├── data/state.json   ← sala, usuários, chamadas e metadados (JSON)
 ├── data/messages/    ← áudios das mensagens aguardando (apagados ao ouvir)
+├── data/audit.jsonl  ← auditoria das transmissões (rotação 5 MB × 3)
+├── data/recordings/  ← WAVs das transmissões (só com RECORD_AUDIO=1)
 ├── docs/API.md       ← documentação das APIs para qualquer plataforma
 ├── src/
 │   ├── server.js     ← servidor + APIs (presença, floor, privado, mensagens)
+│   ├── ws.js         ← WebSocket RFC 6455 mínimo (sem dependências)
+│   ├── audio-relay.js← relay de voz PCM + auditoria por transmissão
+│   ├── audit.js      ← audit.jsonl, rotação, WAV e retenção
 │   └── store.js      ← leitura/escrita do JSON
 ├── public/           ← cliente web de referência (usa as APIs)
 └── tests/            ← testes automatizados da API (api + messages)
@@ -152,8 +194,8 @@ a tela apagada (ver notas em [docs/API.md](docs/API.md)).
 
 ## Publicar no Render (plano gratuito)
 
-O projeto já vem pronto: `render.yaml` na raiz, porta via variável `PORT`,
-HTTPS automático do Render e STUN configurado para o áudio WebRTC.
+O projeto já vem pronto: `render.yaml` na raiz, porta via variável `PORT`
+e HTTPS automático do Render (o canal de áudio vira WSS sozinho).
 
 1. Suba esta pasta para um repositório no GitHub.
 2. No Render: **New → Blueprint**, conecte o repositório e confirme.
@@ -164,13 +206,12 @@ HTTPS automático do Render e STUN configurado para o áudio WebRTC.
    (o nome pode variar se já existir outro igual).
 
 Limitações do plano gratuito: o serviço dorme após 15 min sem uso
-(a primeira entrada depois disso leva ~1 min) e o arquivo JSON não é
-permanente — a sala é fixa, os usuários entram de novo com o nome e
-mensagens de voz aguardando podem se perder num reinício (para uso real,
-rode na sua máquina/VPS com disco permanente).
-
-TURN (opcional, para redes muito fechadas): preencha `TURN_URL`,
-`TURN_USERNAME` e `TURN_CREDENTIAL` nas variáveis de ambiente do Render.
+(a primeira entrada depois disso leva ~1 min) e os arquivos de dados
+não são permanentes — a sala é fixa, os usuários entram de novo com o
+nome e mensagens de voz aguardando, auditoria e gravações podem se
+perder num reinício (para uso real, rode na sua máquina/VPS com disco
+permanente). Não há mais STUN/TURN para configurar: a voz passa pelo
+servidor.
 
 ## Versionamento
 

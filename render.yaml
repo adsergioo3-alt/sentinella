@@ -10,19 +10,10 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      # STUN gratuito (ajuda o áudio WebRTC a atravessar redes diferentes)
-      - key: STUN_URLS
-        value: stun:stun.l.google.com:19302
-      # TURN é opcional (redes muito fechadas). Preencha no painel do Render
-      # se um dia contratar/configurar um servidor TURN:
+      # Voz pelo servidor via WebSocket (WSS no HTTPS do Render).
+      # Não há STUN/TURN para configurar desde a v1.6.0.
       # PIN de entrada na sala (defina no painel do Render)
       - key: ROOM_PIN
-        sync: false
-      - key: TURN_URL
-        sync: false
-      - key: TURN_USERNAME
-        sync: false
-      - key: TURN_CREDENTIAL
         sync: false
       # Senha da central (operador). Sem ela, ninguém entra como operador.
       - key: OPERATOR_PASSWORD
@@ -32,3 +23,9 @@ services:
         value: "2097152"
       - key: VOICE_MESSAGE_TTL_MS
         value: "86400000"
+      # Gravação das transmissões: DESLIGADA por padrão. Só ligue
+      # (RECORD_AUDIO=1) após ler o aviso legal no README.
+      # - key: RECORD_AUDIO
+      #   value: "1"
+      # - key: RECORDING_RETENTION_DAYS
+      #   value: "7"

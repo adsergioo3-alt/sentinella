@@ -1,37 +1,31 @@
-// Cliente de referência Sentinela PTT: WebRTC (áudio direto entre
-// navegadores) + sinalização pelo servidor, usando só as APIs /api/v1.
+// Cliente de referência Sentinela PTT v1.6.0: voz PELO SERVIDOR.
+// Sem WebRTC/TURN: um WebSocket em /api/v1/audio leva e traz PCM
+// 16 kHz (16-bit, mono, frames de 20 ms). O servidor valida o floor
+// e decide quem ouve (geral ou par do privado) — o cliente só envia
+// áudio enquanto transmite e toca o que recebe, automaticamente.
 //
 // Chamada privada central -> colaborador:
-// - o colaborador NÃO interage para ouvir: bipe curto + áudio abre
+// - o colaborador NÃO interage para ouvir: bipe curto + voz abre
 //   automaticamente, microfone mudo por padrão;
 // - o botão PTT grande serve só para responder enquanto pressionado;
-// - enquanto em privado, o áudio do canal geral é cortado nos dois
-//   lados (só o par recebe a track real do microfone; terceiros
-//   seguem com a track silenciosa + áudios gerais mudos).
+// - o isolamento é do servidor: em privado, o geral não chega.
 //
-// Microfone NÃO fica capturado fora da transmissão: cada peer negocia
-// com uma track silenciosa gerada (sender nunca vazio, m-line sendrecv)
-// e o microfone real só é capturado com o floor concedido, trocado no
-// sender via replaceTrack (mesma espécie, sem renegociação) e parado
-// (track.stop()) ao soltar — assim a página não monopoliza o
-// dispositivo e outros apps conseguem usar o microfone.
+// Microfone NÃO fica capturado fora da transmissão: ele só é aberto
+// com o floor concedido e parado (track.stop()) ao soltar — assim a
+// página não monopoliza o dispositivo e outros apps conseguem usar
+// o microfone.
 const $ = (id) => document.getElementById(id);
 let me = null;            // { userId, name, role, token }
+let joinParams = null;    // só em memória, para reentrar se a sessão cair
 let micStream = null;     // microfone REAL: só existe transmitindo
-let silentStream = null;  // track silenciosa gerada (negociação)
 let audioCtx = null;
-const peers = new Map();  // userId -> RTCPeerConnection
-const peerSilentTracks = new Map(); // userId -> clone silencioso do peer
-const peerSenders = new Map();      // userId -> RTCRtpSender do peer
 const users = new Map();  // userId -> { id, name, role, status }
 let speaker = null;       // quem transmite no canal geral
 let privateCall = null;   // chamada privada atual (resumo do servidor)
 let privateSpeaker = null;
-let iceServers = [];
 let config = {};
-let lastSeq = 0;                 // último evento SSE aplicado (dedupe do replay)
-const pendingIce = new Map();    // userId -> candidatos ICE aguardando descrição remota
-const makingOffer = new Set();   // userIds com offer em andamento (anti-glare)
+let lastSeq = 0;          // último evento SSE aplicado (dedupe do replay)
+let eventsSource = null;
 
 // ----- logs de diagnóstico (modal 📋 Logs) -----
 // Buffer circular em memória (últimas 300 entradas) para acompanhar a
@@ -61,11 +55,11 @@ const logInfo = (m) => logMsg("info", m);
 const logWarn = (m) => logMsg("aviso", m);
 const logError = (m) => logMsg("erro", m);
 function shortId(id) { return String(id || "?").slice(0, 6); }
-function peerLabel(id) {
+function userLabel(id) {
   // Nome + id curto da sessão: duas sessões podem ter o mesmo nome
   // (ex.: central no PTTZap e web aberta) e o log precisa diferenciar.
   const u = users.get(id);
-  return u ? `${u.name} [${shortId(id)}]` : `par [${shortId(id)}]`;
+  return u ? `${u.name} [${shortId(id)}]` : `usuário [${shortId(id)}]`;
 }
 function renderLogs() {
   const view = $("logsView");
@@ -80,7 +74,9 @@ $("logsOverlay").addEventListener("pointerdown", (e) => {
   if (e.target === $("logsOverlay")) closeLogs(); // clique fora fecha
 });
 addEventListener("keydown", (e) => {
-  if (e.key === "Escape" && !$("logsOverlay").hidden) closeLogs();
+  if (e.key !== "Escape") return;
+  if (!$("logsOverlay").hidden) closeLogs();
+  if (!$("auditOverlay").hidden) closeAudit();
 });
 $("logsClearBtn").onclick = () => { logEntries.length = 0; logInfo("Logs limpos pelo usuário."); renderLogs(); };
 $("logsCopyBtn").onclick = async () => {
@@ -173,32 +169,294 @@ function renderUsers() {
   }
 }
 
-// Transmitindo = floor concedido E botão segurado. Fora da
-// transmissão o sender de cada peer carrega uma track SILENCIOSA
-// gerada (oscilador com ganho zero): a m-line nasce sendrecv na
-// offer/answer sem segurar o microfone real. NUNCA esvaziar o sender
-// (sender vazio) antes da negociação: m-line sem track nasce
-// sem envio e o áudio não sai (relato de 2026-12-29). Com o floor, o
-// microfone real é capturado e trocado no sender via replaceTrack
-// (áudio por áudio, sem renegociação); ao soltar, volta a silenciosa
-// e as tracks reais são paradas, liberando o dispositivo na hora.
+function ensureAudioCtx() {
+  if (!audioCtx)
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+
+// ----- canal de áudio (WebSocket + PCM pelo servidor) -----
+let audioWs = null;
+let audioReady = false;       // autenticado no canal de áudio
+let audioAuthFailed = false;  // servidor recusou o token (sessão caiu)
+let wsBackoffMs = 1000;
+let wsReconnectTimer = null;
+let rejoinAttempts = 0;
+
+function connectAudio() {
+  if (!me) return;
+  clearTimeout(wsReconnectTimer);
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/api/v1/audio`);
+  ws.binaryType = "arraybuffer";
+  audioWs = ws;
+  audioReady = false;
+  ws.onopen = () => {
+    logInfo("Áudio WS conectado; autenticando…");
+    // Token só dentro do canal (WSS em HTTPS), nunca na URL.
+    ws.send(JSON.stringify({ type: "auth", token: me.token }));
+  };
+  ws.onmessage = (e) => {
+    if (typeof e.data !== "string") return playPcmFrame(e.data);
+    let msg;
+    try { msg = JSON.parse(e.data); } catch { return; }
+    if (msg.type === "ready") {
+      audioReady = true;
+      wsBackoffMs = 1000;
+      rejoinAttempts = 0;
+      logInfo("Áudio WS pronto (PCM 16 kHz pelo servidor, sem TURN)." +
+        (msg.recordingEnabled ? " ⚠️ Gravação de transmissões LIGADA no servidor." : ""));
+    } else if (msg.type === "error") {
+      logWarn(`Áudio WS: servidor respondeu erro (${msg.code || "erro"}).`);
+      if (msg.code === "unauthorized" || msg.code === "auth_timeout")
+        audioAuthFailed = true;
+    } else if (msg.type === "tx-start") {
+      handleTxStart(msg);
+    } else if (msg.type === "tx-end") {
+      handleTxEnd(msg);
+    }
+  };
+  ws.onerror = () => logWarn("Áudio WS: erro de conexão.");
+  ws.onclose = (e) => {
+    if (audioWs === ws) audioWs = null;
+    const wasReady = audioReady;
+    audioReady = false;
+    if (!me) return;
+    if (audioAuthFailed) {
+      // Sessão expirou/servidor reiniciou: reentra na sala com os
+      // mesmos dados (em memória) e reconecta SSE + áudio.
+      audioAuthFailed = false;
+      logWarn("Áudio WS: sessão recusada; reentrando na sala…");
+      scheduleRejoin();
+      return;
+    }
+    logWarn(`Áudio WS caiu (código ${e.code}${wasReady ? "" : ", antes de autenticar"}); ` +
+      `reconectando em ${Math.round(wsBackoffMs / 1000)}s…`);
+    wsReconnectTimer = setTimeout(connectAudio, wsBackoffMs);
+    wsBackoffMs = Math.min(wsBackoffMs * 2, 15000);
+  };
+}
+
+function scheduleRejoin() {
+  if (!joinParams || rejoinAttempts >= 10) {
+    $("status").textContent = "⚠️ Sessão caiu. Recarregue a página e entre de novo.";
+    logError("Reentrada automática desistiu; recarregue a página.");
+    return;
+  }
+  rejoinAttempts++;
+  const delay = Math.min(1000 * 2 ** (rejoinAttempts - 1), 15000);
+  wsReconnectTimer = setTimeout(rejoin, delay);
+}
+
+async function rejoin() {
+  try {
+    // Sai da sessão antiga se ela ainda existir (ex.: encerra chamada
+    // privada órfã); se o token já morreu, o erro é ignorado.
+    await post("/api/v1/leave").catch(() => {});
+    const joined = await post("/api/v1/join", joinParams);
+    if (joined.error) throw new Error(joined.error.code || "join recusado");
+    logInfo("Reentrou na sala; reconectando eventos e áudio.");
+    setupSession(joined);
+  } catch (err) {
+    logWarn(`Reentrada falhou (${err.message}); tentando de novo…`);
+    scheduleRejoin();
+  }
+}
+
+// ----- recepção: jitter buffer simples, reprodução automática -----
+// Acumula ~90 ms antes de começar e agenda AudioBufferSources em
+// sequência contínua (sem picotar). Se um frame atrasa (underrun),
+// reancora com 30 ms; se o atraso acumulado passa de 450 ms, pula
+// para perto do tempo real (rádio ao vivo não pode atrasar).
+const RX_JITTER_SEC = 0.09;
+const RX_MAX_AHEAD_SEC = 0.45;
+let rx = null; // transmissão sendo ouvida agora
+
+function stopRxSources(state) {
+  for (const src of state.sources) {
+    try { src.stop(); } catch {}
+  }
+  state.sources.clear();
+}
+
+function handleTxStart({ from, fromId, scope }) {
+  if (rx && rx.fromId !== fromId) {
+    logInfo(`Áudio: troca de falante (${rx.from || "?"} -> ${from}).`);
+    stopRxSources(rx);
+  }
+  rx = {
+    from, fromId, scope,
+    nextTime: null, frames: 0, underruns: 0, skips: 0,
+    sources: new Set(), ended: false,
+  };
+  logInfo(`🔊 Ouvindo ${from} [${shortId(fromId)}] (${scope === "private" ? "privado" : "geral"})…`);
+}
+
+function handleTxEnd({ fromId }) {
+  if (!rx || rx.fromId !== fromId) return;
+  rx.ended = true;
+  logInfo(`🔇 Fim da transmissão de ${rx.from}: ${rx.frames} frames recebidos, ` +
+    `${rx.underruns} pausa(s) por atraso (jitter), ${rx.skips} salto(s).`);
+  const state = rx;
+  const waitMs = state.nextTime
+    ? Math.max(0, (state.nextTime - ensureAudioCtx().currentTime) * 1000) + 200
+    : 0;
+  setTimeout(() => { if (rx === state) rx = null; }, waitMs);
+}
+
+function playPcmFrame(buffer) {
+  const ctx = ensureAudioCtx();
+  if (!rx) {
+    // Frame sem tx-start (ex.: entrou no meio): toca mesmo assim.
+    rx = { from: "?", fromId: null, scope: "general", nextTime: null,
+      frames: 0, underruns: 0, skips: 0, sources: new Set(), ended: false };
+    logWarn("Áudio: frame recebido sem tx-start; tocando mesmo assim.");
+  }
+  const state = rx;
+  const pcm = new Int16Array(buffer);
+  if (!pcm.length) return;
+  const audioBuffer = ctx.createBuffer(1, pcm.length, 16000);
+  const channel = audioBuffer.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768;
+  const source = ctx.createBufferSource();
+  source.buffer = audioBuffer;
+  source.connect(ctx.destination);
+  const now = ctx.currentTime;
+  if (state.nextTime == null || state.nextTime < now + 0.01) {
+    if (state.frames > 0) state.underruns++; // chegou tarde: pausa audível
+    state.nextTime = now + (state.frames > 0 ? 0.03 : RX_JITTER_SEC);
+  }
+  if (state.nextTime - now > RX_MAX_AHEAD_SEC) {
+    state.skips++;
+    state.nextTime = now + RX_JITTER_SEC;
+  }
+  source.start(state.nextTime);
+  state.nextTime += audioBuffer.duration;
+  state.frames++;
+  state.sources.add(source);
+  source.onended = () => state.sources.delete(source);
+}
+
+// ----- transmissão: captura só com o floor, PCM 16 kHz / 20 ms -----
 let transmitting = false;
 let micCaptureSeq = 0; // invalida captura que resolve após soltar
+let capture = null;    // { source, node, mute } nós de captura ativos
+let txFrames = 0, txBytes = 0, txDropped = 0;
 
-function silentTrackClone() {
-  if (!silentStream) {
-    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    const destination = audioCtx.createMediaStreamDestination();
-    const oscillator = audioCtx.createOscillator();
-    const gain = audioCtx.createGain();
-    gain.gain.value = 0; // silêncio absoluto
-    oscillator.connect(gain).connect(destination);
-    oscillator.start();
-    silentStream = destination.stream;
+function sendPcmFrame(buffer) {
+  if (!transmitting) return;
+  if (audioWs && audioReady && audioWs.readyState === WebSocket.OPEN) {
+    audioWs.send(buffer);
+    txFrames++;
+    txBytes += buffer.byteLength;
+  } else {
+    txDropped++;
   }
-  const clone = silentStream.getAudioTracks()[0].clone();
-  clone.enabled = true; // silêncio gerado, não é o microfone
-  return clone;
+}
+
+// AudioWorklet inline (Blob): reamostra do sampleRate do microfone
+// para 16 kHz e entrega frames de 320 amostras PCM16 (640 bytes).
+const WORKLET_CODE = `
+class PttCapture extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    this.ratio = sampleRate / options.processorOptions.targetRate;
+    this.buf = [];
+    this.pos = 0;
+    this.out = new Int16Array(320);
+    this.outLen = 0;
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    for (let i = 0; i < ch.length; i++) this.buf.push(ch[i]);
+    while (this.pos + 1 < this.buf.length) {
+      const i = Math.floor(this.pos), frac = this.pos - i;
+      const v = this.buf[i] * (1 - frac) + this.buf[i + 1] * frac;
+      const c = Math.max(-1, Math.min(1, v));
+      this.out[this.outLen++] = c < 0 ? c * 32768 : c * 32767;
+      this.pos += this.ratio;
+      if (this.outLen === 320) {
+        const copy = this.out.slice();
+        this.port.postMessage(copy.buffer, [copy.buffer]);
+        this.outLen = 0;
+      }
+    }
+    const consumed = Math.floor(this.pos);
+    if (consumed > 0) { this.buf.splice(0, consumed); this.pos -= consumed; }
+    return true;
+  }
+}
+registerProcessor("ptt-capture", PttCapture);`;
+let workletReady = null;
+function ensureWorklet(ctx) {
+  if (!workletReady) {
+    const url = URL.createObjectURL(
+      new Blob([WORKLET_CODE], { type: "application/javascript" }));
+    workletReady = ctx.audioWorklet.addModule(url)
+      .finally(() => URL.revokeObjectURL(url));
+  }
+  return workletReady;
+}
+
+// Mesma reamostragem no thread principal, para o fallback
+// ScriptProcessor (navegador sem AudioWorklet; API legada, mas ainda
+// funciona e é melhor que não transmitir).
+function makeResampler(inputRate, onFrame) {
+  const ratio = inputRate / 16000;
+  let buf = [], pos = 0;
+  const out = new Int16Array(320);
+  let outLen = 0;
+  return (channel) => {
+    for (let i = 0; i < channel.length; i++) buf.push(channel[i]);
+    while (pos + 1 < buf.length) {
+      const i = Math.floor(pos), frac = pos - i;
+      const v = buf[i] * (1 - frac) + buf[i + 1] * frac;
+      const c = Math.max(-1, Math.min(1, v));
+      out[outLen++] = c < 0 ? c * 32768 : c * 32767;
+      pos += ratio;
+      if (outLen === 320) { onFrame(out.slice().buffer); outLen = 0; }
+    }
+    const consumed = Math.floor(pos);
+    if (consumed > 0) { buf.splice(0, consumed); pos -= consumed; }
+  };
+}
+
+async function startCapture(stream) {
+  const ctx = ensureAudioCtx();
+  const source = ctx.createMediaStreamSource(stream);
+  let node;
+  try {
+    await ensureWorklet(ctx);
+    node = new AudioWorkletNode(ctx, "ptt-capture",
+      { processorOptions: { targetRate: 16000 } });
+    node.port.onmessage = (e) => sendPcmFrame(e.data);
+  } catch (err) {
+    logWarn(`AudioWorklet indisponível (${err.message}); usando ScriptProcessor.`);
+    node = ctx.createScriptProcessor(2048, 1, 1);
+    const resample = makeResampler(ctx.sampleRate, sendPcmFrame);
+    node.onaudioprocess = (e) => resample(e.inputBuffer.getChannelData(0));
+  }
+  // Ganho zero até a saída: mantém o grafo puxando amostras sem
+  // devolver a própria voz no alto-falante (sem eco/feedback).
+  const mute = ctx.createGain();
+  mute.gain.value = 0;
+  source.connect(node);
+  node.connect(mute);
+  mute.connect(ctx.destination);
+  capture = { source, node, mute };
+}
+
+function stopCapture() {
+  if (!capture) return;
+  const { source, node, mute } = capture;
+  capture = null;
+  try { source.disconnect(); } catch {}
+  try { node.disconnect(); } catch {}
+  try { mute.disconnect(); } catch {}
+  if (node.port) node.port.onmessage = null;
+  if ("onaudioprocess" in node) node.onaudioprocess = null;
 }
 
 async function requestMicStream(reason) {
@@ -234,8 +492,8 @@ async function setMic(on) {
   if (on) {
     if (transmitting && micStream) return true;
     transmitting = true;
+    txFrames = 0; txBytes = 0; txDropped = 0;
     updatePttUi(true);
-    applyRouting(); // ainda silencioso até o mic real chegar
     const seq = ++micCaptureSeq;
     const stream = await requestMicStream("transmissão PTT");
     // Soltou o botão (ou perdeu o floor) enquanto capturava: para a
@@ -247,326 +505,57 @@ async function setMic(on) {
     if (!stream) {
       transmitting = false;
       updatePttUi(false);
-      applyRouting();
       $("status").textContent =
         "⚠️ Microfone negado ou indisponível — verifique a permissão do navegador.";
       return false;
     }
     micStream = stream;
-    await applyRouting(); // troca silenciosa -> real nos liberados
+    await startCapture(stream); // frames PCM vão pelo WebSocket
     if (seq !== micCaptureSeq || !transmitting) {
-      // Soltou durante a troca: setMic(false) já liberou; garante.
+      stopCapture();
       if (micStream === stream) { micStream = null; stopMicStream(stream, "botão solto"); }
       return false;
     }
-    logInfo("🎙️ Microfone aberto (transmitindo).");
+    logInfo("🎙️ Microfone aberto (transmitindo pelo servidor).");
     return true;
   }
   const wasTransmitting = transmitting;
   transmitting = false;
   micCaptureSeq++; // invalida captura em andamento
   updatePttUi(false);
+  stopCapture();
   const stream = micStream;
   micStream = null;
-  await applyRouting(); // volta a track silenciosa em todos os senders
   stopMicStream(stream, "fim da transmissão");
-  if (wasTransmitting) logInfo("🔇 Microfone mudo e liberado.");
+  if (wasTransmitting)
+    logInfo(`🔇 Microfone mudo e liberado. Enviados ${txFrames} frames ` +
+      `(${Math.round(txBytes / 1024)} KB) pelo canal de áudio` +
+      (txDropped ? `; ${txDropped} descartados (canal indisponível).` : "."));
   return false;
 }
 
 // Bipe curto de alerta (colaborador ouve sem tocar em nada).
 function beep(freqs = [880, 1320]) {
   try {
-    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-    audioCtx.resume();
+    const ctx = ensureAudioCtx();
     freqs.forEach((f, i) => {
-      const o = audioCtx.createOscillator();
-      const g = audioCtx.createGain();
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
       o.frequency.value = f;
-      g.gain.setValueAtTime(0.25, audioCtx.currentTime + i * 0.18);
-      g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + i * 0.18 + 0.16);
-      o.connect(g).connect(audioCtx.destination);
-      o.start(audioCtx.currentTime + i * 0.18);
-      o.stop(audioCtx.currentTime + i * 0.18 + 0.17);
+      g.gain.setValueAtTime(0.25, ctx.currentTime + i * 0.18);
+      g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.18 + 0.16);
+      o.connect(g).connect(ctx.destination);
+      o.start(ctx.currentTime + i * 0.18);
+      o.stop(ctx.currentTime + i * 0.18 + 0.17);
     });
   } catch (err) { logWarn(`Bipe de alerta falhou: ${err.message}`); }
   if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
 }
 
-function privatePeerId() {
-  if (!privateCall) return null;
-  return privateCall.operator.id === me.userId ? privateCall.target.id : privateCall.operator.id;
-}
-
-// Roteamento do áudio nos dois sentidos:
-// - envio: com o floor, só quem é liberado recebe a track REAL do
-//   microfone no sender (no geral todos; em privado só o par). Sem
-//   floor, todos voltam para a track silenciosa do próprio peer.
-//   O sender nunca fica null: replaceTrack troca áudio por áudio.
-// - recepção: em privado só ouço o par; no geral ouço todos.
-// Retorna a promessa das trocas (quem libera o mic espera a volta
-// para a silenciosa antes de parar a track real).
-function applyRouting() {
-  const peerId = privatePeerId();
-  const realTrack = transmitting ? micStream?.getAudioTracks()[0] : null;
-  const swaps = [];
-  for (const id of peers.keys()) {
-    const allowed = !privateCall || id === peerId;
-    const sender = peerSenders.get(id);
-    const desired = allowed && realTrack ? realTrack : peerSilentTracks.get(id);
-    if (sender && desired && sender.track !== desired)
-      swaps.push(sender.replaceTrack(desired).catch((err) =>
-        logWarn(`WebRTC ${peerLabel(id)}: troca de track falhou: ${err.message}`)));
-    const audio = document.getElementById("audio-" + id);
-    if (audio) {
-      audio.muted = !allowed;
-      if (allowed) audio.play().catch(() => {});
-    }
-  }
-  return Promise.all(swaps);
-}
-
-const iceLocalCount = new Map();  // peerId -> candidatos ICE locais gerados
-const iceRemoteCount = new Map(); // peerId -> candidatos ICE recebidos
-const iceLocalTypes = new Map();  // peerId -> Set("host/udp", "srflx/udp", "relay/udp"…)
-const iceRemoteTypes = new Map();
-function noteIceType(map, peerId, kind) {
-  if (!map.has(peerId)) map.set(peerId, new Set());
-  map.get(peerId).add(kind);
-}
-// Resumo de diagnóstico se a ligação não fechar: após 6s e 15s da
-// criação do peer, registra estados e tipos de candidato dos dois
-// lados. Sem candidato relay (TURN) e sem connected, o suspeito é
-// NAT/rede fechada entre os aparelhos — o servidor só sinaliza.
-function scheduleIceWatchdog(peerId, pc) {
-  for (const delay of [6000, 15000]) {
-    setTimeout(() => {
-      if (peers.get(peerId) !== pc) return; // peer já fechado/trocado
-      const ok = ["connected", "completed"].includes(pc.iceConnectionState);
-      const types = (m) => [...(m.get(peerId) || [])].join(",") || "nenhum";
-      const summary = `WebRTC ${peerLabel(peerId)}: resumo após ${delay / 1000}s — ` +
-        `ICE=${pc.iceConnectionState}, conexão=${pc.connectionState}, ` +
-        `sinalização=${pc.signalingState}, candidatos locais=${iceLocalCount.get(peerId) || 0} ` +
-        `(${types(iceLocalTypes)}), remotos=${iceRemoteCount.get(peerId) || 0} ` +
-        `(${types(iceRemoteTypes)}), fila ICE pendente=${(pendingIce.get(peerId) || []).length}.`;
-      if (ok) { logInfo(summary + " Ligação de voz fechada ✅"); return; }
-      logWarn(summary);
-      const hasRelay = [...(iceLocalTypes.get(peerId) || []), ...(iceRemoteTypes.get(peerId) || [])]
-        .some((t) => t.startsWith("relay"));
-      if (!hasRelay)
-        logWarn(`WebRTC ${peerLabel(peerId)}: nenhum candidato relay (TURN) — ` +
-          `se os aparelhos estão em redes diferentes, NAT fechado pode impedir o áudio; ` +
-          `configurar TURN no servidor é o próximo passo.`);
-    }, delay);
-  }
-}
-function iceKind(candidate) {
-  const text = typeof candidate === "string" ? candidate : candidate?.candidate || "";
-  const type = / typ (\w+)/.exec(text)?.[1] || "?";
-  const proto = /\s(udp|tcp)\s/i.exec(text)?.[1]?.toLowerCase() || "?";
-  return `${type}/${proto}`;
-}
-function createPeer(peerId) {
-  // Guarda idempotente por userId (sessão): um único RTCPeerConnection
-  // por par. Chamadas repetidas (lista inicial + user-joined +
-  // ensurePeers) reaproveitam o peer existente, sem offer duplicada.
-  const existing = peers.get(peerId);
-  if (existing) return existing;
-  logInfo(`WebRTC: criando peer com ${peerLabel(peerId)} ` +
-    `(ICE servers: ${iceServers.length ? iceServers.map((s) => [].concat(s.urls).join(",")).join(" | ") : "nenhum"}).`);
-  const pc = new RTCPeerConnection({ iceServers });
-  peers.set(peerId, pc);
-  // Track silenciosa própria deste peer, presente no sender desde
-  // já: é isso que faz a m-line nascer sendrecv na offer/answer sem
-  // capturar o microfone real. Com o floor, applyRouting troca pela
-  // track real (replaceTrack) só nos peers liberados.
-  const silent = silentTrackClone();
-  peerSilentTracks.set(peerId, silent);
-  const sender = pc.addTrack(silent, new MediaStream([silent]));
-  peerSenders.set(peerId, sender);
-  for (const tr of pc.getTransceivers()) tr.direction = "sendrecv";
-  applyRouting();
-  scheduleIceWatchdog(peerId, pc);
-  pc.onicecandidate = (e) => {
-    if (e.candidate) {
-      const n = (iceLocalCount.get(peerId) || 0) + 1;
-      iceLocalCount.set(peerId, n);
-      noteIceType(iceLocalTypes, peerId, iceKind(e.candidate));
-      logInfo(`WebRTC ${peerLabel(peerId)}: candidato ICE local #${n} (${iceKind(e.candidate)}, IP mascarado).`);
-      post("/api/v1/signal", { to: peerId, kind: "ice", data: e.candidate });
-    } else {
-      logInfo(`WebRTC ${peerLabel(peerId)}: coleta ICE local concluída ` +
-        `(${iceLocalCount.get(peerId) || 0} candidatos).`);
-    }
-  };
-  pc.onconnectionstatechange = () =>
-    logInfo(`WebRTC ${peerLabel(peerId)}: conexão = ${pc.connectionState}.`);
-  pc.onsignalingstatechange = () =>
-    logInfo(`WebRTC ${peerLabel(peerId)}: sinalização = ${pc.signalingState}.`);
-  pc.ontrack = (e) => {
-    let audio = document.getElementById("audio-" + peerId);
-    if (!audio) {
-      audio = document.createElement("audio");
-      audio.id = "audio-" + peerId;
-      audio.autoplay = true;
-      audio.playsInline = true;
-      $("audios").appendChild(audio);
-    }
-    // Cliente nativo pode mandar a track sem stream associado:
-    // sem este fallback o elemento fica sem fonte e não toca nada.
-    logInfo(`WebRTC ${peerLabel(peerId)}: track remota recebida ` +
-      `(${e.track.kind}, muted=${e.track.muted}, stream=${e.streams[0] ? "sim" : "não"}).`);
-    e.track.onmute = () => logWarn(`WebRTC ${peerLabel(peerId)}: track remota ficou muda (mute).`);
-    e.track.onunmute = () => logInfo(`WebRTC ${peerLabel(peerId)}: track remota voltou (unmute).`);
-    audio.srcObject = e.streams[0] || new MediaStream([e.track]);
-    // Tocar é obrigatório: sem play() explícito alguns navegadores
-    // seguram o áudio remoto mesmo com autoplay. Se bloquear, o
-    // próximo toque/clique na tela retoma (ouvir sem interagir é a
-    // regra; isto é só a rede de segurança do navegador).
-    audio.play()
-      .then(() => logInfo(`WebRTC ${peerLabel(peerId)}: áudio remoto tocando.`))
-      .catch((err) => {
-        logWarn(`WebRTC ${peerLabel(peerId)}: autoplay do áudio remoto bloqueado (${err.name}).`);
-        $("status").textContent = "🔇 Toque na tela uma vez para liberar o áudio do rádio.";
-        addEventListener("pointerdown", () => audio.play().catch(() => {}), { once: true });
-      });
-    applyRouting(); // respeita privado já em andamento
-  };
-  pc.oniceconnectionstatechange = () => {
-    const state = pc.iceConnectionState;
-    (state === "failed" || state === "disconnected" ? logWarn : logInfo)(
-      `WebRTC ${peerLabel(peerId)}: ICE = ${state}.`);
-    if (state === "failed")
-      logWarn(`WebRTC ${peerLabel(peerId)}: ICE falhou — redes podem exigir TURN ` +
-        `(hoje o servidor anuncia: ${iceServers.length ? "STUN/TURN configurado" : "nenhum ICE server"}).`);
-    // ICE caiu (troca de rede, NAT): o lado "iniciador" (menor id,
-    // determinístico para os dois não brigarem) reinicia o ICE com
-    // nova offer; o outro lado só responde.
-    if (pc.iceConnectionState === "failed" && me && me.userId < peerId) {
-      logInfo(`WebRTC ${peerLabel(peerId)}: reiniciando ICE (nova offer).`);
-      sendOffer(peerId, { iceRestart: true })
-        .catch((err) => logError(`WebRTC ${peerLabel(peerId)}: ICE restart falhou: ${err.message}`));
-    }
-  };
-  return pc;
-}
-
-function forgetPeer(peerId) {
-  peers.get(peerId)?.close(); peers.delete(peerId);
-  peerSilentTracks.get(peerId)?.stop(); peerSilentTracks.delete(peerId);
-  peerSenders.delete(peerId);
-}
-
-async function sendOffer(peerId, options = {}) {
-  // Offer única por par: se já há offer em andamento para esta sessão
-  // (ensurePeers chamado duas vezes), não manda outra.
-  if (makingOffer.has(peerId) && !options.iceRestart) {
-    logInfo(`WebRTC ${peerLabel(peerId)}: offer já em andamento; duplicada ignorada.`);
-    return;
-  }
-  const pc = peers.get(peerId) || createPeer(peerId);
-  makingOffer.add(peerId);
-  try {
-    const offer = await pc.createOffer(options);
-    await pc.setLocalDescription(offer);
-    const r = await post("/api/v1/signal", { to: peerId, kind: "offer", data: offer });
-    if (r.error) {
-      logWarn(`WebRTC ${peerLabel(peerId)}: offer recusada pelo servidor (${r.error.code || "erro"}); peer fechado.`);
-      forgetPeer(peerId);
-    } else {
-      logInfo(`WebRTC ${peerLabel(peerId)}: offer enviada${options.iceRestart ? " (ICE restart)" : ""}.`);
-    }
-  } finally {
-    makingOffer.delete(peerId);
-  }
-}
-
-async function callPeer(peerId) {
-  if (peers.has(peerId)) return;
-  // Em privado, sinalização com terceiros é bloqueada pelo servidor;
-  // conecta quando a chamada terminar (ensurePeers).
-  if (privateCall && peerId !== privatePeerId()) return;
-  await sendOffer(peerId);
-}
-
-async function flushPendingIce(peerId) {
-  const pc = peers.get(peerId);
-  const queue = pendingIce.get(peerId) || [];
-  pendingIce.delete(peerId);
-  if (!pc) return;
-  if (queue.length)
-    logInfo(`WebRTC ${peerLabel(peerId)}: aplicando ${queue.length} candidato(s) ICE que aguardavam.`);
-  for (const candidate of queue)
-    try { await pc.addIceCandidate(candidate); }
-    catch (err) { logWarn(`WebRTC ${peerLabel(peerId)}: candidato ICE recusado: ${err.message}`); }
-}
-
-function ensurePeers() {
-  for (const id of users.keys()) if (id !== me.userId) callPeer(id);
-}
-
-async function handleSignal({ from, kind, data }) {
-  if (privateCall && from !== privatePeerId()) {
-    logInfo(`Sinalização ${kind} de ${peerLabel(from)} ignorada (em chamada privada).`);
-    return; // nada do geral em privado
-  }
-  try { await handleSignalInner({ from, kind, data }); }
-  catch (err) { logError(`WebRTC ${peerLabel(from)}: erro ao tratar ${kind}: ${err.message}`); }
-}
-async function handleSignalInner({ from, kind, data }) {
-  let pc = peers.get(from);
-  if (kind === "offer") {
-    logInfo(`WebRTC ${peerLabel(from)}: offer recebida.`);
-    if (!pc) pc = createPeer(from);
-    // Glare: os dois ofereceram ao mesmo tempo. O lado "educado"
-    // (menor id) desfaz a própria offer e aceita a do outro; o outro
-    // ignora a offer recebida e espera a answer da sua.
-    const collision = makingOffer.has(from) || pc.signalingState !== "stable";
-    if (collision && me.userId > from) {
-      logInfo(`WebRTC ${peerLabel(from)}: offer simultânea (glare) ignorada; aguardando answer.`);
-      return;
-    }
-    if (collision) {
-      logInfo(`WebRTC ${peerLabel(from)}: offer simultânea (glare); desfazendo a minha (rollback).`);
-      await pc.setLocalDescription({ type: "rollback" }).catch(() => {});
-    }
-    await pc.setRemoteDescription(data);
-    await flushPendingIce(from);
-    const answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
-    logInfo(`WebRTC ${peerLabel(from)}: answer enviada.`);
-    post("/api/v1/signal", { to: from, kind: "answer", data: answer });
-    applyRouting();
-  } else if (kind === "answer" && pc) {
-    logInfo(`WebRTC ${peerLabel(from)}: answer recebida.`);
-    if (pc.signalingState === "have-local-offer") {
-      await pc.setRemoteDescription(data);
-      await flushPendingIce(from);
-      applyRouting();
-    }
-  } else if (kind === "ice") {
-    const n = (iceRemoteCount.get(from) || 0) + 1;
-    iceRemoteCount.set(from, n);
-    noteIceType(iceRemoteTypes, from, iceKind(data));
-    logInfo(`WebRTC ${peerLabel(from)}: candidato ICE recebido #${n} (${iceKind(data)}, IP mascarado)` +
-      `${pc?.remoteDescription ? "." : " — aguardando descrição remota."}`);
-    // ICE pode chegar antes da offer/answer (POSTs em paralelo) ou
-    // antes de o peer existir: guarda e aplica após a descrição remota,
-    // em vez de descartar o candidato.
-    if (pc?.remoteDescription) {
-      try { await pc.addIceCandidate(data); }
-      catch (err) { logWarn(`WebRTC ${peerLabel(from)}: candidato ICE recusado: ${err.message}`); }
-    } else {
-      if (!pendingIce.has(from)) pendingIce.set(from, []);
-      pendingIce.get(from).push(data);
-    }
-  }
-}
-
 // ----- chamada privada -----
 function showPrivate(call, incoming) {
   logInfo(`Chamada privada ${incoming ? "recebida" : "iniciada"}: ` +
-    `${call.operator.name} (central) ↔ ${call.target.name}. Canal geral cortado.`);
+    `${call.operator.name} (central) ↔ ${call.target.name}. Canal geral cortado pelo servidor.`);
   privateCall = call;
   privateSpeaker = call.speaker || null;
   setMic(false); // microfone mudo por padrão, sempre
@@ -580,13 +569,8 @@ function showPrivate(call, incoming) {
     $("status").textContent = "Não precisa tocar em nada para ouvir. Segure o botão só se for responder.";
   }
   $("pttHint").textContent = "Segure para responder no privado. Solte para ouvir.";
-  setMic(false);
+  updatePttUi(false);
   if (incoming) beep();
-  // Garante conexão WebRTC com o par mesmo se ela ainda não existia
-  // (ex.: central chamou antes de o peer do canal geral conectar).
-  const peerId = privatePeerId();
-  if (peerId && !peers.has(peerId)) callPeer(peerId);
-  applyRouting();
   renderUsers();
 }
 
@@ -601,15 +585,14 @@ function hidePrivate(reason) {
     ? "Chamada privada encerrada por inatividade. Você voltou ao canal geral. 🎧"
     : "Chamada privada encerrada. Você voltou ao canal geral. 🎧";
   $("pttHint").textContent = "Segure o botão (ou a tecla espaço) para transmitir. Solte para ouvir.";
+  updatePttUi(false);
   beep([660]);
-  applyRouting();
-  ensurePeers(); // conecta com quem entrou durante o privado
   renderUsers();
   playVoiceQueue(); // mensagens aguardando tocam ao voltar ao geral
 }
 
 async function startPrivateCall(targetId) {
-  logInfo(`Central: chamando ${peerLabel(targetId)} no privado…`);
+  logInfo(`Central: chamando ${userLabel(targetId)} no privado…`);
   const r = await post("/api/v1/calls/private", { targetId });
   if (r.error) { logWarn(`Chamada privada recusada: ${r.error.code || r.error.message}`); return alert(r.error.message); }
   if (!privateCall) showPrivate(r.call, false);
@@ -702,9 +685,9 @@ async function toggleRecording() {
   if (!to) return alert("Informe o nome do colaborador (pode estar offline).");
   if (!window.MediaRecorder)
     return alert("Este navegador não suporta gravação de áudio (MediaRecorder). Use Chrome/Edge/Firefox atual, em localhost ou HTTPS.");
-  // Microfone real só durante a gravação, em stream próprio: os
-  // senders dos peers seguem com a track silenciosa, então ninguém
-  // na sala ouve a gravação ao vivo. Ao parar/cancelar, libera.
+  // Microfone real só durante a gravação, em stream próprio: nada é
+  // enviado ao canal de áudio, então ninguém na sala ouve a gravação
+  // ao vivo. Ao parar/cancelar, libera.
   recordStarting = true;
   recordStream = await requestMicStream("gravação de mensagem de voz");
   recordStarting = false;
@@ -799,6 +782,68 @@ async function refreshKnownNames() {
     .map((n) => `<option value="${n.name.replace(/"/g, "&quot;")}">`).join("");
 }
 
+// ----- auditoria de transmissões (só central) -----
+const AUDIT_RESULT_LABEL = {
+  delivered: "✅ entregue", "no-listeners": "🔇 sem ouvintes",
+  interrupted: "⚠️ interrompida",
+};
+function openAudit() { $("auditOverlay").hidden = false; refreshAudit(); $("auditCloseBtn").focus(); }
+function closeAudit() { $("auditOverlay").hidden = true; }
+$("auditBtn").onclick = openAudit;
+$("auditCloseBtn").onclick = closeAudit;
+$("auditOverlay").addEventListener("pointerdown", (e) => {
+  if (e.target === $("auditOverlay")) closeAudit();
+});
+$("auditRefreshBtn").onclick = () => refreshAudit();
+
+async function downloadWithAuth(path, filename) {
+  const r = await fetch(path, { headers: { Authorization: "Bearer " + me.token } });
+  if (!r.ok) {
+    const data = await r.json().catch(() => ({}));
+    alert(data.error?.message || "Download indisponível.");
+    return;
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await r.blob());
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+$("auditCsvBtn").onclick = () =>
+  downloadWithAuth("/api/v1/audit?format=csv&limit=1000", "sentinela-auditoria.csv");
+
+async function refreshAudit() {
+  if (me?.role !== "operator") return;
+  const data = await get("/api/v1/audit?limit=50");
+  const ul = $("auditList");
+  ul.innerHTML = "";
+  $("auditNote").textContent = data.recordingEnabled
+    ? "⚠️ Gravação de transmissões LIGADA no servidor (RECORD_AUDIO=1)."
+    : "Gravação de áudio desligada — só o registro de quem falou, quando e para quem.";
+  for (const t of data.transmissions || []) {
+    const li = document.createElement("li");
+    const when = new Date(t.startedAt).toLocaleString("pt-BR",
+      { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const scope = t.scope === "private" ? `🔒 privado com ${t.peer?.name || "?"}` : "📢 geral";
+    const text = document.createElement("span");
+    text.textContent = `${when} · ${t.speaker?.name || "?"} · ${scope} · ` +
+      `${(t.durationMs / 1000).toFixed(1)}s · ${t.listeners} ouvinte(s) · ` +
+      (AUDIT_RESULT_LABEL[t.result] || t.result);
+    li.appendChild(text);
+    if (t.recording) {
+      const btn = document.createElement("button");
+      btn.textContent = "⬇️ Áudio";
+      btn.title = "Baixar gravação desta transmissão";
+      btn.onclick = () => downloadWithAuth(
+        `/api/v1/audit/${t.id}/audio`, `transmissao-${t.id}.wav`);
+      li.appendChild(btn);
+    }
+    ul.appendChild(li);
+  }
+  if (!ul.children.length)
+    ul.innerHTML = "<li>Nenhuma transmissão registrada ainda.</li>";
+}
+
 // ----- entrada -----
 function selectedRole() {
   return document.querySelector('input[name="role"]:checked').value;
@@ -820,10 +865,10 @@ async function loadConfig() {
   const c = await (await fetch("/api/v1/config")).json();
   logInfo(`Config do servidor: versão ${c.version}, PIN ${c.pinRequired ? "exigido" : "não exigido"}, ` +
     `central ${c.operatorAvailable ? "disponível" : "indisponível"}, ` +
-    `ICE servers: ${(c.iceServers || []).map((s) => [].concat(s.urls).join(",")).join(" | ") || "nenhum"}.`);
+    `áudio ${c.audio?.transport || "?"} PCM ${c.audio?.sampleRate || "?"} Hz pelo servidor, ` +
+    `gravação ${c.recordingEnabled ? "LIGADA" : "desligada"}.`);
   config = c;
   showVersion(c.version);
-  iceServers = c.iceServers || [];
   if (!c.operatorAvailable) {
     document.querySelector('input[name="role"][value="operator"]').disabled = true;
     $("operatorNote").hidden = false;
@@ -831,57 +876,18 @@ async function loadConfig() {
   refreshJoinForm();
   return c;
 }
-// Entrar só depois do /config: sem ele não há STUN e a voz não
-// atravessa redes diferentes.
 const configReady = loadConfig().catch((err) => {
   logError(`Falha ao carregar /api/v1/config: ${err.message}`);
   showVersion(null); return null;
 });
 
-$("joinBtn").onclick = async () => {
-  const name = $("name").value.trim();
-  if (!name) return alert("Digite seu nome.");
-  const role = selectedRole();
-  if (!(await configReady)) await loadConfig().catch(() => {});
-  logInfo(`Entrando na sala como ${name} (${role === "operator" ? "central" : "colaborador"})…`);
-  // Pede a permissão do microfone já na entrada (para o primeiro PTT
-  // não travar no prompt), mas LIBERA o dispositivo em seguida: fora
-  // da transmissão a página não segura o microfone e outros apps
-  // conseguem usá-lo. Os peers negociam com track silenciosa.
-  const probe = await requestMicStream("permissão ao entrar na sala");
-  if (!probe)
-    return alert("Não consegui acessar o microfone. Use localhost ou HTTPS e permita o microfone.");
-  stopMicStream(probe, "permissão concedida; só captura ao transmitir");
-  setMic(false);
-  beep([440]); // desbloqueia o áudio do navegador já no clique de entrar
-
-  const joined = await post("/api/v1/join", {
-    name, role,
-    pin: $("pin").value.trim(),
-    password: $("operatorPassword").value,
-  });
-  if (joined.error) {
-    logWarn(`Entrada recusada pelo servidor (${joined.error.code || "erro"}).`);
-    return alert(joined.error.message);
-  }
-  me = { userId: joined.user.id, name: joined.user.name, role: joined.user.role, token: joined.token };
-  logInfo(`Entrou na sala ${joined.room.name} como ${me.name} ` +
-    `(${me.role === "operator" ? "central" : "colaborador"}); ` +
-    `${joined.peers.length} pessoa(s) já na sala.`);
-  $("room").textContent = joined.room.name + (me.role === "operator" ? " — central 🎧" : "");
-  users.set(me.userId, joined.user);
-  for (const p of joined.peers) users.set(p.id, p);
-  logInfo(`Sessões na sala: eu [${shortId(me.userId)}]` +
-    (joined.peers.length
-      ? "; " + joined.peers.map((p) => `${p.name} [${shortId(p.id)}] (${p.role === "operator" ? "central" : "colaborador"})`).join("; ")
-      : " (sozinho)") + ".");
-  speaker = joined.speaker;
-
+function connectEvents() {
+  if (eventsSource) eventsSource.close();
   // cursor do join: o servidor reentrega o que aconteceu entre o join
-  // e a abertura do SSE (answer/ICE inclusos); nas reconexões o
-  // EventSource manda Last-Event-ID sozinho.
-  lastSeq = joined.cursor || 0;
+  // e a abertura do SSE; nas reconexões o EventSource manda
+  // Last-Event-ID sozinho.
   const events = new EventSource(`/api/v1/events?token=${me.token}&cursor=${lastSeq}`);
+  eventsSource = events;
   let sseOpenedOnce = false;
   events.onopen = () => {
     logInfo(sseOpenedOnce ? "SSE reconectado (eventos retomados)." : "SSE conectado (eventos ao vivo).");
@@ -908,27 +914,20 @@ $("joinBtn").onclick = async () => {
       renderUsers();
     }
     if (ev.type === "user-left") {
-      logInfo(`Presença: ${peerLabel(ev.userId)} saiu da sala; peer fechado.`);
+      logInfo(`Presença: ${userLabel(ev.userId)} saiu da sala.`);
       users.delete(ev.userId);
-      forgetPeer(ev.userId);
-      iceLocalCount.delete(ev.userId); iceRemoteCount.delete(ev.userId);
-      iceLocalTypes.delete(ev.userId); iceRemoteTypes.delete(ev.userId);
-      pendingIce.delete(ev.userId); makingOffer.delete(ev.userId);
-      document.getElementById("audio-" + ev.userId)?.remove();
       renderUsers();
     }
     if (ev.type === "floor") {
       speaker = ev.speaker;
-      logInfo(speaker ? `Floor geral: ${peerLabel(speaker)} está falando.` : "Floor geral livre.");
+      logInfo(speaker ? `Floor geral: ${userLabel(speaker)} está falando.` : "Floor geral livre.");
       if (!privateCall && speaker !== me.userId) setMic(false);
       renderUsers();
     }
-    if (ev.type === "signal") handleSignal(ev);
     if (ev.type === "private-call-incoming") {
-      // Ouvir é automático: bipe, áudio aberto, mic mudo. Só confirma entrega.
+      // Ouvir é automático: bipe, voz pelo canal de áudio, mic mudo.
       showPrivate(ev.call, true);
       post(`/api/v1/calls/${ev.call.id}/delivered`);
-      ensurePeers();
     }
     if (ev.type === "private-call-started" && !privateCall) showPrivate(ev.call, false);
     if (ev.type === "private-call-delivered") {
@@ -937,7 +936,7 @@ $("joinBtn").onclick = async () => {
     }
     if (ev.type === "private-floor") {
       privateSpeaker = ev.speaker;
-      logInfo(privateSpeaker ? `Floor privado: ${peerLabel(privateSpeaker)} está falando.` : "Floor privado livre.");
+      logInfo(privateSpeaker ? `Floor privado: ${userLabel(privateSpeaker)} está falando.` : "Floor privado livre.");
       if (privateSpeaker !== me.userId) setMic(false);
     }
     if (ev.type === "private-call-ended" && privateCall?.id === ev.call.id)
@@ -954,10 +953,26 @@ $("joinBtn").onclick = async () => {
       refreshSentMessages();
     }
   };
+}
 
-  // Quem entra chama quem já estava na sala
-  ensurePeers();
-
+// Monta a sessão após join (ou reentrada): presença, SSE e áudio.
+function setupSession(joined) {
+  me = { userId: joined.user.id, name: joined.user.name, role: joined.user.role, token: joined.token };
+  users.clear();
+  users.set(me.userId, joined.user);
+  for (const p of joined.peers) users.set(p.id, p);
+  speaker = joined.speaker;
+  privateCall = null;
+  privateSpeaker = null;
+  document.body.classList.remove("in-private");
+  $("privateBox").hidden = true;
+  logInfo(`Sessões na sala: eu [${shortId(me.userId)}]` +
+    (joined.peers.length
+      ? "; " + joined.peers.map((p) => `${p.name} [${shortId(p.id)}] (${p.role === "operator" ? "central" : "colaborador"})`).join("; ")
+      : " (sozinho)") + ".");
+  lastSeq = joined.cursor || 0;
+  connectEvents();
+  connectAudio();
   document.body.classList.toggle("operator", me.role === "operator");
   $("joinBox").hidden = true;
   $("radioBox").hidden = false;
@@ -965,6 +980,7 @@ $("joinBtn").onclick = async () => {
     ? "Você é a central 🎧 — Privado ou Msg em cada colaborador."
     : "Você está na sala. Se a central chamar ou mandar mensagem, você ouve automaticamente. 🎧";
   $("pttBtn").disabled = false;
+  updatePttUi(false);
   renderUsers();
   if (me.role === "operator") {
     $("operatorBox").hidden = false;
@@ -973,6 +989,40 @@ $("joinBtn").onclick = async () => {
   } else {
     enqueueVoiceMessages(joined.pendingMessages); // ouve ao entrar, sem tocar
   }
+}
+
+$("joinBtn").onclick = async () => {
+  const name = $("name").value.trim();
+  if (!name) return alert("Digite seu nome.");
+  const role = selectedRole();
+  if (!(await configReady)) await loadConfig().catch(() => {});
+  logInfo(`Entrando na sala como ${name} (${role === "operator" ? "central" : "colaborador"})…`);
+  // Pede a permissão do microfone já na entrada (para o primeiro PTT
+  // não travar no prompt), mas LIBERA o dispositivo em seguida: fora
+  // da transmissão a página não segura o microfone e outros apps
+  // conseguem usá-lo.
+  const probe = await requestMicStream("permissão ao entrar na sala");
+  if (!probe)
+    return alert("Não consegui acessar o microfone. Use localhost ou HTTPS e permita o microfone.");
+  stopMicStream(probe, "permissão concedida; só captura ao transmitir");
+  setMic(false);
+  beep([440]); // desbloqueia o áudio do navegador já no clique de entrar
+
+  joinParams = {
+    name, role,
+    pin: $("pin").value.trim(),
+    password: $("operatorPassword").value,
+  };
+  const joined = await post("/api/v1/join", joinParams);
+  if (joined.error) {
+    logWarn(`Entrada recusada pelo servidor (${joined.error.code || "erro"}).`);
+    return alert(joined.error.message);
+  }
+  logInfo(`Entrou na sala ${joined.room.name} como ${joined.user.name} ` +
+    `(${joined.user.role === "operator" ? "central" : "colaborador"}); ` +
+    `${joined.peers.length} pessoa(s) já na sala.`);
+  $("room").textContent = joined.room.name + (joined.user.role === "operator" ? " — central 🎧" : "");
+  setupSession(joined);
 };
 
 // ----- PTT (geral ou resposta no privado: mesmo botão) -----
@@ -986,12 +1036,14 @@ async function startTalk() {
   const r = await post("/api/v1/ptt/start");
   if (r.granted) {
     logInfo(`PTT: floor concedido (${r.scope || (privateCall ? "private" : "general")}).`);
+    if (!audioReady)
+      logWarn("PTT: canal de áudio ainda não pronto; a voz pode não sair até reconectar.");
     if (r.scope === "private") privateSpeaker = me.userId; else speaker = me.userId;
     // Soltou o botão antes de o servidor conceder: não transmite
     // nem captura o microfone.
     if (!pttHeld) return stopTalk();
     renderUsers();
-    await setMic(true); // captura o mic e troca nos senders liberados
+    await setMic(true); // captura o mic e envia PCM pelo WebSocket
     // Soltou durante a captura: setMic já liberou; devolve o floor.
     if (!pttHeld) return stopTalk();
   } else {
@@ -1006,7 +1058,7 @@ async function stopTalk() {
   if (!me) return;
   const talking = privateCall ? privateSpeaker === me.userId : speaker === me.userId;
   if (!talking) { await setMic(false); return; }
-  await setMic(false); // volta à silenciosa e para a track real
+  await setMic(false); // para a captura e libera o microfone
   if (privateCall) privateSpeaker = null; else speaker = null;
   logInfo("PTT: soltou o botão, liberando o floor.");
   await post("/api/v1/ptt/stop");
@@ -1027,7 +1079,8 @@ btn.addEventListener("pointerup", releaseBtn);
 btn.addEventListener("pointercancel", releaseBtn);
 btn.addEventListener("contextmenu", (e) => e.preventDefault());
 addEventListener("keydown", (e) => {
-  if (e.code === "Space" && !e.repeat && me && $("logsOverlay").hidden) {
+  if (e.code === "Space" && !e.repeat && me &&
+      $("logsOverlay").hidden && $("auditOverlay").hidden) {
     e.preventDefault(); pttHeld = true; startTalk();
   }
 });

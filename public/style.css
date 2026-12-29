@@ -102,3 +102,19 @@ body.operator .versionBadge { font-size: 11.5px; padding: 2px 8px; }
   #logsView { font-size: 11.5px; min-height: 200px; }
   .logsAuto { margin-left: 0; }
 }
+
+/* Auditoria de transmissões (só central): botão discreto no painel
+   do operador + modal no mesmo padrão do modal de logs. */
+#auditBtn { flex: 1; background: #374151; color: #fff; padding: 8px; font-size: 13.5px; border-radius: 9px; margin-top: 6px; }
+#auditOverlay { position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,.65);
+  display: grid; place-items: center; padding: 12px; }
+#auditOverlay[hidden] { display: none; }
+#auditModal { width: min(760px, 96vw); max-height: 92vh; display: flex; flex-direction: column;
+  background: #0b1220; border: 1px solid #374151; border-radius: 14px; padding: 14px; text-align: left; }
+#auditModal h2 { margin: 0; font-size: 18px; }
+#auditCloseBtn { background: #374151; color: #fff; width: 34px; height: 34px; font-size: 16px; border-radius: 9px; }
+#auditList { flex: 1; overflow: auto; list-style: none; padding: 0; margin: 0; }
+#auditList li { background: #111827; margin: 3px 0; padding: 6px 10px; border-radius: 8px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13.5px; }
+#auditList button { background: #1d4ed8; color: #fff; padding: 5px 10px; font-size: 12.5px;
+  border-radius: 7px; white-space: nowrap; }

@@ -44,12 +44,13 @@ test("fluxo completo: entrar, presença, sinalização e PTT", async () => {
   const ev = await call(`/events/poll?cursor=${a.json.cursor}&timeout=2`, { token: a.json.token });
   assert.ok(ev.json.events.some((e) => e.type === "user-joined" && e.user.name === "Eli"));
 
-  // Sinalização WebRTC Adriano -> Eli
-  const sig = await call("/signal", { method: "POST", token: a.json.token,
-    body: { to: b.json.user.id, kind: "offer", data: { sdp: "fake" } } });
-  assert.equal(sig.json.ok, true);
-  const evB = await call(`/events/poll?cursor=${b.json.cursor}&timeout=2`, { token: b.json.token });
-  assert.ok(evB.json.events.some((e) => e.type === "signal" && e.kind === "offer"));
+  // Config anuncia o canal de áudio pelo servidor (sem WebRTC/ICE).
+  const config = await call("/config");
+  assert.equal(config.json.audio.transport, "websocket");
+  assert.equal(config.json.audio.path, "/api/v1/audio");
+  assert.equal(config.json.audio.sampleRate, 16000);
+  assert.equal(config.json.iceServers, undefined);
+  assert.equal(config.json.recordingEnabled, false);
 
   // PTT: Adriano fala, Eli é negado, Adriano solta, Eli consegue
   const p1 = await call("/ptt/start", { method: "POST", token: a.json.token });
@@ -122,18 +123,10 @@ test("chamada privada: central chama, só o alvo recebe, floor liberado", async 
   assert.equal(presence.json.online.find((u) => u.id === eli.user.id).status, "private");
   assert.equal(presence.json.online.find((u) => u.id === op.user.id).status, "private");
 
-  // Sinalização: terceiro não sinaliza para quem está em privado;
-  // central -> alvo funciona e não chega ao terceiro.
-  const blocked = await call("/signal", { method: "POST", token: terceiro.token,
-    body: { to: eli.user.id, kind: "offer", data: { sdp: "x" } } });
-  assert.equal(blocked.status, 403);
-  const sig = await call("/signal", { method: "POST", token: op.token,
-    body: { to: eli.user.id, kind: "offer", data: { sdp: "privado" } } });
-  assert.equal(sig.json.ok, true);
-  const evEli2 = await poll(eli, evEli.json.cursor);
-  assert.ok(evEli2.json.events.some((e) => e.type === "signal" && e.scope === "private"));
+  // O isolamento do áudio em si é testado em audio-relay.test.js
+  // (só o par recebe os frames PCM pelo WebSocket).
   const evTerceiro2 = await poll(terceiro, evTerceiro.json.cursor);
-  assert.ok(!evTerceiro2.json.events.some((e) => e.type === "signal"));
+  assert.ok(!evTerceiro2.json.events.some((e) => e.type.startsWith("private-")));
 
   // Alvo confirma entrega; central recebe o evento.
   const delivered = await call(`/calls/${callId}/delivered`, { method: "POST", token: eli.token });
