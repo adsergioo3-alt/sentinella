@@ -6,13 +6,23 @@
 //   automaticamente, microfone mudo por padrão;
 // - o botão PTT grande serve só para responder enquanto pressionado;
 // - enquanto em privado, o áudio do canal geral é cortado nos dois
-//   lados (clone do microfone fechado para terceiros + áudios gerais
-//   mudos).
+//   lados (só o par recebe a track real do microfone; terceiros
+//   seguem com a track silenciosa + áudios gerais mudos).
+//
+// Microfone NÃO fica capturado fora da transmissão: cada peer negocia
+// com uma track silenciosa gerada (sender nunca vazio, m-line sendrecv)
+// e o microfone real só é capturado com o floor concedido, trocado no
+// sender via replaceTrack (mesma espécie, sem renegociação) e parado
+// (track.stop()) ao soltar — assim a página não monopoliza o
+// dispositivo e outros apps conseguem usar o microfone.
 const $ = (id) => document.getElementById(id);
 let me = null;            // { userId, name, role, token }
-let localStream = null;   // microfone (começa mudo)
+let micStream = null;     // microfone REAL: só existe transmitindo
+let silentStream = null;  // track silenciosa gerada (negociação)
+let audioCtx = null;
 const peers = new Map();  // userId -> RTCPeerConnection
-const peerTracks = new Map(); // userId -> clone da track do mic (um por peer)
+const peerSilentTracks = new Map(); // userId -> clone silencioso do peer
+const peerSenders = new Map();      // userId -> RTCRtpSender do peer
 const users = new Map();  // userId -> { id, name, role, status }
 let speaker = null;       // quem transmite no canal geral
 let privateCall = null;   // chamada privada atual (resumo do servidor)
@@ -163,28 +173,108 @@ function renderUsers() {
   }
 }
 
-// Transmitindo = floor concedido E botão segurado. A track original
-// do microfone fica sempre enabled; quem abre/fecha o envio é o clone
-// dela em cada peer (enabled em applyRouting). NUNCA esvaziar o sender
-// antes da offer/answer: m-line negociada sem track nasce sem envio
-// (recvonly/inactive) e colocar a track depois, sem renegociar, não
-// faz o áudio sair — ninguém ouvia ninguém, com presença e floor OK
-// (relato de 2026-12-29). O clone por peer também isola o privado:
-// só o clone do par abre, os demais seguem mudos.
+// Transmitindo = floor concedido E botão segurado. Fora da
+// transmissão o sender de cada peer carrega uma track SILENCIOSA
+// gerada (oscilador com ganho zero): a m-line nasce sendrecv na
+// offer/answer sem segurar o microfone real. NUNCA esvaziar o sender
+// (sender vazio) antes da negociação: m-line sem track nasce
+// sem envio e o áudio não sai (relato de 2026-12-29). Com o floor, o
+// microfone real é capturado e trocado no sender via replaceTrack
+// (áudio por áudio, sem renegociação); ao soltar, volta a silenciosa
+// e as tracks reais são paradas, liberando o dispositivo na hora.
 let transmitting = false;
-function setMic(on) {
-  if (on !== transmitting) logInfo(on ? "🎙️ Microfone aberto (transmitindo)." : "🔇 Microfone mudo.");
-  transmitting = on;
-  if (localStream) localStream.getAudioTracks().forEach((t) => (t.enabled = true));
+let micCaptureSeq = 0; // invalida captura que resolve após soltar
+
+function silentTrackClone() {
+  if (!silentStream) {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const destination = audioCtx.createMediaStreamDestination();
+    const oscillator = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    gain.gain.value = 0; // silêncio absoluto
+    oscillator.connect(gain).connect(destination);
+    oscillator.start();
+    silentStream = destination.stream;
+  }
+  const clone = silentStream.getAudioTracks()[0].clone();
+  clone.enabled = true; // silêncio gerado, não é o microfone
+  return clone;
+}
+
+async function requestMicStream(reason) {
+  logInfo(`Microfone: capturando (${reason})…`);
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    const track = stream.getAudioTracks()[0];
+    logInfo(`Microfone capturado (${reason}; track ${track?.readyState}, muted=${track?.muted}).`);
+    return stream;
+  } catch (err) {
+    logError(`getUserMedia falhou — microfone negado (${reason}; ${err.name}): ` +
+      `permissão recusada ou página sem HTTPS/localhost.`);
+    return null;
+  }
+}
+
+function stopMicStream(stream, reason) {
+  if (!stream) return;
+  stream.getTracks().forEach((t) => t.stop());
+  logInfo(`Microfone liberado (${reason}).`);
+}
+
+function updatePttUi(on) {
   $("pttBtn").classList.toggle("transmitting", on);
   $("pttBtn").textContent = on
     ? "🔴 TRANSMITINDO…"
     : privateCall ? "🎙️ SEGURE PARA RESPONDER" : "🎙️ SEGURE PARA FALAR";
-  applyRouting();
+}
+
+async function setMic(on) {
+  if (on) {
+    if (transmitting && micStream) return true;
+    transmitting = true;
+    updatePttUi(true);
+    applyRouting(); // ainda silencioso até o mic real chegar
+    const seq = ++micCaptureSeq;
+    const stream = await requestMicStream("transmissão PTT");
+    // Soltou o botão (ou perdeu o floor) enquanto capturava: para a
+    // track recém-capturada e não transmite nada.
+    if (seq !== micCaptureSeq || !transmitting) {
+      stopMicStream(stream, "botão solto durante a captura");
+      return false;
+    }
+    if (!stream) {
+      transmitting = false;
+      updatePttUi(false);
+      applyRouting();
+      $("status").textContent =
+        "⚠️ Microfone negado ou indisponível — verifique a permissão do navegador.";
+      return false;
+    }
+    micStream = stream;
+    await applyRouting(); // troca silenciosa -> real nos liberados
+    if (seq !== micCaptureSeq || !transmitting) {
+      // Soltou durante a troca: setMic(false) já liberou; garante.
+      if (micStream === stream) { micStream = null; stopMicStream(stream, "botão solto"); }
+      return false;
+    }
+    logInfo("🎙️ Microfone aberto (transmitindo).");
+    return true;
+  }
+  const wasTransmitting = transmitting;
+  transmitting = false;
+  micCaptureSeq++; // invalida captura em andamento
+  updatePttUi(false);
+  const stream = micStream;
+  micStream = null;
+  await applyRouting(); // volta a track silenciosa em todos os senders
+  stopMicStream(stream, "fim da transmissão");
+  if (wasTransmitting) logInfo("🔇 Microfone mudo e liberado.");
+  return false;
 }
 
 // Bipe curto de alerta (colaborador ouve sem tocar em nada).
-let audioCtx = null;
 function beep(freqs = [880, 1320]) {
   try {
     audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
@@ -209,22 +299,31 @@ function privatePeerId() {
 }
 
 // Roteamento do áudio nos dois sentidos:
-// - envio: minha voz só sai com o floor (transmitting) e, em privado,
-//   só para o par; o clone de cada peer fica sempre no sender (desde
-//   a negociação) e só o enabled dele abre/fecha;
+// - envio: com o floor, só quem é liberado recebe a track REAL do
+//   microfone no sender (no geral todos; em privado só o par). Sem
+//   floor, todos voltam para a track silenciosa do próprio peer.
+//   O sender nunca fica null: replaceTrack troca áudio por áudio.
 // - recepção: em privado só ouço o par; no geral ouço todos.
+// Retorna a promessa das trocas (quem libera o mic espera a volta
+// para a silenciosa antes de parar a track real).
 function applyRouting() {
   const peerId = privatePeerId();
+  const realTrack = transmitting ? micStream?.getAudioTracks()[0] : null;
+  const swaps = [];
   for (const id of peers.keys()) {
     const allowed = !privateCall || id === peerId;
-    const clone = peerTracks.get(id);
-    if (clone) clone.enabled = allowed && transmitting;
+    const sender = peerSenders.get(id);
+    const desired = allowed && realTrack ? realTrack : peerSilentTracks.get(id);
+    if (sender && desired && sender.track !== desired)
+      swaps.push(sender.replaceTrack(desired).catch((err) =>
+        logWarn(`WebRTC ${peerLabel(id)}: troca de track falhou: ${err.message}`)));
     const audio = document.getElementById("audio-" + id);
     if (audio) {
       audio.muted = !allowed;
       if (allowed) audio.play().catch(() => {});
     }
   }
+  return Promise.all(swaps);
 }
 
 const iceLocalCount = new Map();  // peerId -> candidatos ICE locais gerados
@@ -277,12 +376,14 @@ function createPeer(peerId) {
     `(ICE servers: ${iceServers.length ? iceServers.map((s) => [].concat(s.urls).join(",")).join(" | ") : "nenhum"}).`);
   const pc = new RTCPeerConnection({ iceServers });
   peers.set(peerId, pc);
-  // Clone próprio deste peer, presente no sender desde já (mudo):
-  // é isso que faz a m-line nascer sendrecv na offer/answer.
-  const clone = localStream.getAudioTracks()[0].clone();
-  clone.enabled = false;
-  peerTracks.set(peerId, clone);
-  pc.addTrack(clone, new MediaStream([clone]));
+  // Track silenciosa própria deste peer, presente no sender desde
+  // já: é isso que faz a m-line nascer sendrecv na offer/answer sem
+  // capturar o microfone real. Com o floor, applyRouting troca pela
+  // track real (replaceTrack) só nos peers liberados.
+  const silent = silentTrackClone();
+  peerSilentTracks.set(peerId, silent);
+  const sender = pc.addTrack(silent, new MediaStream([silent]));
+  peerSenders.set(peerId, sender);
   for (const tr of pc.getTransceivers()) tr.direction = "sendrecv";
   applyRouting();
   scheduleIceWatchdog(peerId, pc);
@@ -350,6 +451,12 @@ function createPeer(peerId) {
   return pc;
 }
 
+function forgetPeer(peerId) {
+  peers.get(peerId)?.close(); peers.delete(peerId);
+  peerSilentTracks.get(peerId)?.stop(); peerSilentTracks.delete(peerId);
+  peerSenders.delete(peerId);
+}
+
 async function sendOffer(peerId, options = {}) {
   // Offer única por par: se já há offer em andamento para esta sessão
   // (ensurePeers chamado duas vezes), não manda outra.
@@ -365,7 +472,7 @@ async function sendOffer(peerId, options = {}) {
     const r = await post("/api/v1/signal", { to: peerId, kind: "offer", data: offer });
     if (r.error) {
       logWarn(`WebRTC ${peerLabel(peerId)}: offer recusada pelo servidor (${r.error.code || "erro"}); peer fechado.`);
-      pc.close(); peers.delete(peerId); peerTracks.get(peerId)?.stop(); peerTracks.delete(peerId);
+      forgetPeer(peerId);
     } else {
       logInfo(`WebRTC ${peerLabel(peerId)}: offer enviada${options.iceRestart ? " (ICE restart)" : ""}.`);
     }
@@ -579,7 +686,7 @@ $("playVoiceBtn").onclick = () => { beep([440]); playVoiceQueue(); };
 
 // Central: gravar (até 60s) e enviar para um nome, online ou offline.
 let recorder = null, recordChunks = [], recordTimer = null, recordStartedAt = 0;
-let recordCancelled = false;
+let recordCancelled = false, recordStarting = false, recordStream = null;
 
 function pickRecorderMime() {
   if (!window.MediaRecorder) return null;
@@ -590,22 +697,32 @@ function pickRecorderMime() {
 
 async function toggleRecording() {
   if (recorder?.state === "recording") return recorder.stop(); // para e envia
+  if (recordStarting) return; // clique duplo enquanto captura o mic
   const to = $("voiceTo").value.trim();
   if (!to) return alert("Informe o nome do colaborador (pode estar offline).");
-  if (!window.MediaRecorder || !localStream)
+  if (!window.MediaRecorder)
     return alert("Este navegador não suporta gravação de áudio (MediaRecorder). Use Chrome/Edge/Firefox atual, em localhost ou HTTPS.");
+  // Microfone real só durante a gravação, em stream próprio: os
+  // senders dos peers seguem com a track silenciosa, então ninguém
+  // na sala ouve a gravação ao vivo. Ao parar/cancelar, libera.
+  recordStarting = true;
+  recordStream = await requestMicStream("gravação de mensagem de voz");
+  recordStarting = false;
+  if (!recordStream)
+    return alert("Não consegui acessar o microfone para gravar. Verifique a permissão do navegador.");
   const mime = pickRecorderMime();
-  // Clone da track: grava sem abrir o microfone para a sala (os clones
-  // dos peers continuam fechados; ninguém ouve a gravação ao vivo).
-  const track = localStream.getAudioTracks()[0].clone();
-  track.enabled = true;
-  recorder = new MediaRecorder(new MediaStream([track]), mime ? { mimeType: mime } : undefined);
+  recorder = new MediaRecorder(recordStream, mime ? { mimeType: mime } : undefined);
   recordChunks = [];
   recordCancelled = false;
   recorder.ondataavailable = (e) => { if (e.data.size) recordChunks.push(e.data); };
+  recorder.onerror = (e) => {
+    logError(`Gravação de mensagem de voz falhou: ${e.error?.message || "erro do MediaRecorder"}`);
+    if (recorder?.state === "recording") recorder.stop();
+  };
   recorder.onstop = async () => {
     clearInterval(recordTimer);
-    track.stop();
+    stopMicStream(recordStream, "fim da gravação de mensagem de voz");
+    recordStream = null;
     $("recordBtn").classList.remove("recording");
     $("recordBtn").textContent = "⏺️ Gravar mensagem";
     $("cancelRecordBtn").hidden = true;
@@ -727,16 +844,14 @@ $("joinBtn").onclick = async () => {
   const role = selectedRole();
   if (!(await configReady)) await loadConfig().catch(() => {});
   logInfo(`Entrando na sala como ${name} (${role === "operator" ? "central" : "colaborador"})…`);
-  try {
-    localStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    });
-    const track = localStream.getAudioTracks()[0];
-    logInfo(`Microfone liberado (track ${track?.readyState}, muted=${track?.muted}).`);
-  } catch (err) {
-    logError(`getUserMedia falhou (${err.name}): microfone negado ou página sem HTTPS/localhost.`);
+  // Pede a permissão do microfone já na entrada (para o primeiro PTT
+  // não travar no prompt), mas LIBERA o dispositivo em seguida: fora
+  // da transmissão a página não segura o microfone e outros apps
+  // conseguem usá-lo. Os peers negociam com track silenciosa.
+  const probe = await requestMicStream("permissão ao entrar na sala");
+  if (!probe)
     return alert("Não consegui acessar o microfone. Use localhost ou HTTPS e permita o microfone.");
-  }
+  stopMicStream(probe, "permissão concedida; só captura ao transmitir");
   setMic(false);
   beep([440]); // desbloqueia o áudio do navegador já no clique de entrar
 
@@ -795,11 +910,10 @@ $("joinBtn").onclick = async () => {
     if (ev.type === "user-left") {
       logInfo(`Presença: ${peerLabel(ev.userId)} saiu da sala; peer fechado.`);
       users.delete(ev.userId);
-      peers.get(ev.userId)?.close(); peers.delete(ev.userId);
+      forgetPeer(ev.userId);
       iceLocalCount.delete(ev.userId); iceRemoteCount.delete(ev.userId);
       iceLocalTypes.delete(ev.userId); iceRemoteTypes.delete(ev.userId);
       pendingIce.delete(ev.userId); makingOffer.delete(ev.userId);
-      peerTracks.get(ev.userId)?.stop(); peerTracks.delete(ev.userId);
       document.getElementById("audio-" + ev.userId)?.remove();
       renderUsers();
     }
@@ -866,20 +980,20 @@ let pttHeld = false; // botão fisicamente segurado agora
 async function startTalk() {
   if (!me) return;
   if (privateCall ? privateSpeaker === me.userId : speaker === me.userId) return;
-  const track = localStream?.getAudioTracks()[0];
-  if (track && (track.muted || track.readyState !== "live")) {
-    logWarn(`PTT: microfone mudo/desconectado (muted=${track.muted}, estado=${track.readyState}).`);
-    $("status").textContent = "⚠️ Microfone mudo ou desconectado neste aparelho — verifique a permissão do navegador.";
-  }
+  // Microfone real só é capturado DEPOIS do floor concedido: floor
+  // negado não captura nada e não monopoliza o dispositivo.
   logInfo(`PTT: pedindo floor (${privateCall ? "privado" : "geral"})…`);
   const r = await post("/api/v1/ptt/start");
   if (r.granted) {
     logInfo(`PTT: floor concedido (${r.scope || (privateCall ? "private" : "general")}).`);
     if (r.scope === "private") privateSpeaker = me.userId; else speaker = me.userId;
-    // Soltou o botão antes de o servidor conceder: não transmite.
+    // Soltou o botão antes de o servidor conceder: não transmite
+    // nem captura o microfone.
     if (!pttHeld) return stopTalk();
-    setMic(true);
     renderUsers();
+    await setMic(true); // captura o mic e troca nos senders liberados
+    // Soltou durante a captura: setMic já liberou; devolve o floor.
+    if (!pttHeld) return stopTalk();
   } else {
     logWarn("PTT: floor negado (canal ocupado).");
     $("status").textContent = privateCall
@@ -891,8 +1005,8 @@ async function startTalk() {
 async function stopTalk() {
   if (!me) return;
   const talking = privateCall ? privateSpeaker === me.userId : speaker === me.userId;
-  if (!talking) { setMic(false); return; }
-  setMic(false);
+  if (!talking) { await setMic(false); return; }
+  await setMic(false); // volta à silenciosa e para a track real
   if (privateCall) privateSpeaker = null; else speaker = null;
   logInfo("PTT: soltou o botão, liberando o floor.");
   await post("/api/v1/ptt/stop");
@@ -918,3 +1032,27 @@ addEventListener("keydown", (e) => {
   }
 });
 addEventListener("keyup", (e) => { if (e.code === "Space") releaseBtn(); });
+
+// Página oculta ou fechando: libera o microfone imediatamente (e
+// devolve o floor), para nunca prender o dispositivo em segundo
+// plano. Vale para transmissão e para gravação de mensagem.
+addEventListener("pagehide", () => {
+  pttHeld = false;
+  setMic(false);
+  if (recorder?.state === "recording") { recordCancelled = true; recorder.stop(); }
+  stopMicStream(recordStream, "página fechando");
+  recordStream = null;
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "hidden") return;
+  if (transmitting || micStream) {
+    logInfo("Página oculta: liberando microfone e floor.");
+    pttHeld = false;
+    stopTalk();
+  }
+  if (recorder?.state === "recording") {
+    logInfo("Página oculta: cancelando gravação e liberando microfone.");
+    recordCancelled = true;
+    recorder.stop();
+  }
+});

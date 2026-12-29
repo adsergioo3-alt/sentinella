@@ -139,7 +139,7 @@ No SSE, como nem toda plataforma permite header, também aceita
 
 ### GET /config — configuração do cliente (sem token)
 ```json
-{ "version": "1.5.1", "iceServers": [{ "urls": ["stun:stun.l.google.com:19302"] }],
+{ "version": "1.5.2", "iceServers": [{ "urls": ["stun:stun.l.google.com:19302"] }],
   "pinRequired": true,
   "operatorAvailable": true,
   "privateCallTimeoutMs": 300000,
@@ -152,7 +152,7 @@ não ofereça entrada de central.
 
 ### GET /health — servidor vivo? (sem token)
 ```json
-{ "ok": true, "version": "1.5.1" }
+{ "ok": true, "version": "1.5.2" }
 ```
 
 ### GET /room — sala, quem está online e quem fala (sem token)

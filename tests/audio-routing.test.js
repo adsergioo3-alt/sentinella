@@ -1,11 +1,13 @@
-// Regressão 2026-12-29: ninguém ouvia ninguém, mas presença/floor
-// funcionavam. Causa: o sender era esvaziado com replaceTrack(null)
-// ANTES da offer/answer; m-line negociada sem track nasce sem envio
-// (recvonly/inactive) e replaceTrack(track) depois, sem renegociação,
-// não faz o áudio sair. Correção: cada peer tem um clone próprio da
-// track do microfone, sempre presente no sender desde a negociação;
-// quem abre/fecha é o enabled do clone (mudo fora do floor e, no
-// privado, só o clone do par abre).
+// Regressões de áudio ao vivo (2026-12-29):
+// 1) Ninguém ouvia ninguém: sender esvaziado com replaceTrack(null)
+//    antes da offer/answer fazia a m-line nascer sem envio.
+// 2) Página monopolizava o microfone: a track real ficava capturada
+//    desde a entrada na sala, mesmo sem transmitir.
+// Correção v1.5.2: cada peer negocia com track SILENCIOSA gerada
+// (sender nunca vazio, sendrecv) e o microfone real só é capturado
+// com o floor concedido, trocado via replaceTrack (áudio por áudio,
+// sem renegociação) só nos peers liberados; ao soltar, volta a
+// silenciosa e a track real é parada, liberando o dispositivo.
 const { test } = require("node:test");
 const assert = require("node:assert");
 const fs = require("node:fs");
@@ -16,18 +18,20 @@ const app = fs.readFileSync(
 
 test("sender nunca fica sem track: nada de replaceTrack(null)", () => {
   assert.doesNotMatch(app, /replaceTrack\(\s*null\s*\)/);
-  assert.doesNotMatch(app, /replaceTrack\(/);
+  assert.match(app, /sender\.replaceTrack\(desired\)/);
 });
 
-test("cada peer recebe clone próprio da track, mudo ao nascer", () => {
-  assert.match(app, /peerTracks/);
-  assert.match(app, /\.clone\(\)/);
-  assert.match(app, /clone\.enabled = false/);
-  assert.match(app, /pc\.addTrack\(clone/);
+test("cada peer negocia com track silenciosa gerada (ganho zero)", () => {
+  assert.match(app, /createMediaStreamDestination/);
+  assert.match(app, /gain\.gain\.value = 0/);
+  assert.match(app, /const silent = silentTrackClone\(\)/);
+  assert.match(app, /pc\.addTrack\(silent/);
+  assert.match(app, /tr\.direction = "sendrecv"/);
 });
 
-test("roteamento abre só o clone liberado e só transmitindo", () => {
-  assert.match(app, /clone\.enabled = allowed && transmitting/);
+test("roteamento: track real só para liberado e transmitindo", () => {
+  assert.match(app, /const realTrack = transmitting \? micStream/);
+  assert.match(app, /allowed && realTrack \? realTrack : peerSilentTracks\.get\(id\)/);
 });
 
 test("áudio remoto sem stream (cliente nativo) ainda toca", () => {

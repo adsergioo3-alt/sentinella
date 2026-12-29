@@ -1,6 +1,6 @@
-# Sentinela PTT 📻 — v1.5.1
+# Sentinela PTT 📻 — v1.5.2
 
-> **v1.5.1:** correção a partir dos logs reais de 2026-12-29 — peer
+> **v1.5.2:** correção a partir dos logs reais de 2026-12-29 — peer
 > WebRTC idempotente por sessão (um `RTCPeerConnection` por par, offer
 > única, sem candidatos duplicados), log com id curto de cada sessão
 > para diferenciar duas sessões com o mesmo nome, e resumo ICE após
