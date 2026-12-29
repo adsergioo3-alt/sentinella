@@ -1,4 +1,4 @@
-// Cliente de referência Sentinela PTT v1.7.1: voz PELO SERVIDOR.
+// Cliente de referência Sentinela PTT v1.7.2: voz PELO SERVIDOR.
 // Sem WebRTC/TURN: um WebSocket em /api/v1/audio leva e traz PCM
 // 16 kHz (16-bit, mono, frames de 20 ms). O servidor valida o floor
 // e decide quem ouve (geral ou par do privado) — o cliente só envia
