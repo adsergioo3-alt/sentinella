@@ -302,6 +302,7 @@ html[data-theme="dark"] #auditList li { background: #151f32; }
   background: var(--surface-soft); color: var(--ink); border: 1px solid var(--line);
 }
 .operatorHistory { display: none; }
+body.operator #operatorBox { display: none !important; }
 .operatorHistory summary { cursor: pointer; color: var(--muted); font-size: 13px; font-weight: 750; }
 .operatorHistory #sentMessages { margin-top: 8px; }
 

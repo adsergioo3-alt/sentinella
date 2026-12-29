@@ -1,6 +1,6 @@
-# Sentinela PTT 📻 — v1.7.2
+# Sentinela PTT 📻 — v1.7.3
 
-> **v1.7.2 — histórico da central oculto:** remove a linha de histórico e auditoria da tela principal. A v1.7.1 adicionou tema escuro persistente e PTT compacto sempre acessível. A v1.7.0 renovou o layout web e adotou PTT por toque alternado: um toque liga, o seguinte desliga (com limite de 60s). A base continua a da v1.6.0 — **voz pelo servidor, sem TURN:** o áudio ao vivo não vai
+> **v1.7.3 — caixa de mensagem de voz oculta na central web:** remove os controles de gravação e envio da tela da central. A v1.7.2 ocultou o histórico e a auditoria da tela principal. A v1.7.1 adicionou tema escuro persistente e PTT compacto sempre acessível. A v1.7.0 renovou o layout web e adotou PTT por toque alternado: um toque liga, o seguinte desliga (com limite de 60s). A base continua a da v1.6.0 — **voz pelo servidor, sem TURN:** o áudio ao vivo não vai
 > mais direto entre os aparelhos (WebRTC mesh, que falhava entre redes
 > diferentes sem servidor TURN). Agora cada cliente abre um
 > **WebSocket no próprio servidor** (`GET /api/v1/audio`), autentica
